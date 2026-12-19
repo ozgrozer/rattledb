@@ -29,3 +29,9 @@ user.bazelrc
 *~
 *.swp
 .DS_Store
+
+# Node.js packages and examples
+node_modules/
+dist/
+.next/
+*.tsbuildinfo
