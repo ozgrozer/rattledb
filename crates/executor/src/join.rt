@@ -1,0 +1,551 @@
+// Hash join (equi-join) and nested-loop join execution for INNER and LEFT OUTER joins.
+
+use sql_parser::{BinOp, Expr, JoinKind, Literal, OrderBy, SelectItem};
+use crate::agg::{exec_group_by_rows, hash_value};
+use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
+use crate::eval::{apply_offset_limit, cmp_values, deduplicate_rows, like_match};
+use crate::plan::{BoundJoin, table_ref};
+
+#[derive(Debug, Clone)]
+pub struct JoinedTableRef {
+    pub table_idx: usize,
+    pub table_name: String,
+    pub alias: String,
+    pub col_offset: usize,
+    pub col_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CombinedSchema {
+    pub tables: Vec<JoinedTableRef>,
+    pub col_names: Vec<String>,
+}
+
+impl CombinedSchema {
+    pub fn from_single(table_idx: usize, table: &Table, alias: Option<&str>) -> CombinedSchema {
+        let mut col_names = Vec::with_capacity(table.schema.columns.len());
+        let mut c = 0;
+        while c < table.schema.columns.len() {
+            col_names.push(table.schema.columns[c].name.clone());
+            c += 1;
+        }
+        let al = match alias {
+            Some(a) => a.to_string(),
+            None => table.schema.name.clone(),
+        };
+        CombinedSchema {
+            tables: vec![JoinedTableRef {
+                table_idx,
+                table_name: table.schema.name.clone(),
+                alias: al,
+                col_offset: 0,
+                col_count: col_names.len(),
+            }],
+            col_names,
+        }
+    }
+
+    pub fn append_table(&mut self, table_idx: usize, table: &Table, alias: Option<&str>) {
+        let offset = self.col_names.len();
+        let count = table.schema.columns.len();
+        let mut c = 0;
+        while c < count {
+            self.col_names.push(table.schema.columns[c].name.clone());
+            c += 1;
+        }
+        let al = match alias {
+            Some(a) => a.to_string(),
+            None => table.schema.name.clone(),
+        };
+        self.tables.push(JoinedTableRef {
+            table_idx,
+            table_name: table.schema.name.clone(),
+            alias: al,
+            col_offset: offset,
+            col_count: count,
+        });
+    }
+
+    pub fn resolve_col(&self, table_qual: Option<&str>, col_name: &str) -> Result<usize, String> {
+        let target_col = col_name.to_ascii_lowercase();
+        if let Some(tq) = table_qual {
+            let target_tbl = tq.to_ascii_lowercase();
+            let mut t = 0;
+            while t < self.tables.len() {
+                let tr = &self.tables[t];
+                if tr.alias.to_ascii_lowercase() == target_tbl
+                    || tr.table_name.to_ascii_lowercase() == target_tbl
+                {
+                    let mut c = 0;
+                    while c < tr.col_count {
+                        let idx = tr.col_offset + c;
+                        if self.col_names[idx].to_ascii_lowercase() == target_col {
+                            return Ok(idx);
+                        }
+                        c += 1;
+                    }
+                    return Err(format!("no such column: {}.{}", tq, col_name));
+                }
+                t += 1;
+            }
+            return Err(format!("no such table/alias: {}", tq));
+        }
+
+        let mut i = 0;
+        while i < self.col_names.len() {
+            if self.col_names[i].to_ascii_lowercase() == target_col {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(format!("no such column: {}", col_name))
+    }
+
+    pub fn table_col_range(&self, table_qual: &str) -> Result<(usize, usize), String> {
+        let target_tbl = table_qual.to_ascii_lowercase();
+        let mut t = 0;
+        while t < self.tables.len() {
+            let tr = &self.tables[t];
+            if tr.alias.to_ascii_lowercase() == target_tbl
+                || tr.table_name.to_ascii_lowercase() == target_tbl
+            {
+                return Ok((tr.col_offset, tr.col_offset + tr.col_count));
+            }
+            t += 1;
+        }
+        Err(format!("no such table/alias: {}", table_qual))
+    }
+}
+
+/// Checks if an ON expression is a simple equi-join (left_col = right_col),
+/// returning (left_schema_col_idx, right_table_col_idx).
+pub fn detect_equi_join(
+    left_schema: &CombinedSchema,
+    right_table: &Table,
+    right_alias: &str,
+    on_expr: &Expr,
+) -> Option<(usize, usize)> {
+    if let Expr::Binary { left, op: BinOp::Eq, right } = on_expr {
+        let l_in_left = resolve_expr_in_schema(left_schema, left);
+        let r_in_right = resolve_expr_in_right(right_table, right_alias, right);
+        if let (Some(lc), Some(rc)) = (l_in_left, r_in_right) {
+            return Some((lc, rc));
+        }
+        let r_in_left = resolve_expr_in_schema(left_schema, right);
+        let l_in_right = resolve_expr_in_right(right_table, right_alias, left);
+        if let (Some(lc), Some(rc)) = (r_in_left, l_in_right) {
+            return Some((lc, rc));
+        }
+    }
+    None
+}
+
+fn resolve_expr_in_schema(schema: &CombinedSchema, expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::QualifiedColumn { table, column } => schema.resolve_col(Some(table), column).ok(),
+        Expr::Column(name) => schema.resolve_col(None, name).ok(),
+        _ => None,
+    }
+}
+
+fn resolve_expr_in_right(table: &Table, alias: &str, expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::QualifiedColumn { table: tq, column } => {
+            let tql = tq.to_ascii_lowercase();
+            if tql == alias.to_ascii_lowercase() || tql == table.schema.name.to_ascii_lowercase() {
+                table.schema.col_index(column)
+            } else {
+                None
+            }
+        }
+        Expr::Column(name) => table.schema.col_index(name),
+        _ => None,
+    }
+}
+
+pub fn eval_row_value_expr(
+    schema: &CombinedSchema,
+    row: &Row,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::Column(name) => {
+            let ci = schema.resolve_col(None, name)?;
+            Ok(row[ci].clone())
+        }
+        Expr::QualifiedColumn { table, column } => {
+            let ci = schema.resolve_col(Some(table), column)?;
+            Ok(row[ci].clone())
+        }
+        Expr::UnaryNeg(inner) => match eval_row_value_expr(schema, row, inner, params)? {
+            Value::Integer(v) => Ok(Value::Integer(-v)),
+            Value::Real(v) => Ok(Value::Real(-v)),
+            Value::Null => Ok(Value::Null),
+            _ => Err("cannot negate non-numeric value".to_string()),
+        },
+        Expr::Binary { left, op, right } => {
+            let lv = eval_row_value_expr(schema, row, left, params)?;
+            let rv = eval_row_value_expr(schema, row, right, params)?;
+            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                return Ok(Value::Null);
+            }
+            match (lv, rv) {
+                (Value::Integer(a), Value::Integer(b)) => match op {
+                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
+                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
+                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
+                    BinOp::Div => {
+                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
+                    }
+                    _ => Err("invalid arithmetic operator".to_string()),
+                },
+                (a, b) => {
+                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    match op {
+                        BinOp::Add => Ok(Value::Real(fa + fb)),
+                        BinOp::Sub => Ok(Value::Real(fa - fb)),
+                        BinOp::Mul => Ok(Value::Real(fa * fb)),
+                        BinOp::Div => Ok(Value::Real(fa / fb)),
+                        _ => Err("invalid arithmetic operator".to_string()),
+                    }
+                }
+            }
+        }
+        _ => Err("invalid row value expression".to_string()),
+    }
+}
+
+pub fn eval_row_bool_expr(
+    schema: &CombinedSchema,
+    row: &Row,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<bool, String> {
+    match expr {
+        Expr::Not(inner) => Ok(!eval_row_bool_expr(schema, row, inner, params)?),
+        Expr::IsNull { expr, negated } => {
+            let v = eval_row_value_expr(schema, row, expr, params)?;
+            let is_n = matches!(v, Value::Null);
+            Ok(if *negated { !is_n } else { is_n })
+        }
+        Expr::InList { expr, list, negated } => {
+            let v = eval_row_value_expr(schema, row, expr, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(false);
+            }
+            let mut found = false;
+            let mut i = 0;
+            while i < list.len() {
+                let item = eval_row_value_expr(schema, row, &list[i], params)?;
+                if !matches!(item, Value::Null) && cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            Ok(if *negated { !found } else { found })
+        }
+        Expr::Like { expr, pattern, negated } => {
+            let v = eval_row_value_expr(schema, row, expr, params)?;
+            let p = eval_row_value_expr(schema, row, pattern, params)?;
+            match (v, p) {
+                (Value::Text(s), Value::Text(pat)) => {
+                    let matched = like_match(&s, &pat);
+                    Ok(if *negated { !matched } else { matched })
+                }
+                _ => Ok(false),
+            }
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_row_value_expr(schema, row, expr, params)?;
+            let lo = eval_row_value_expr(schema, row, low, params)?;
+            let hi = eval_row_value_expr(schema, row, high, params)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(false);
+            }
+            Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
+        }
+        Expr::Binary { left, op, right } => match op {
+            BinOp::And => Ok(eval_row_bool_expr(schema, row, left, params)?
+                && eval_row_bool_expr(schema, row, right, params)?),
+            BinOp::Or => Ok(eval_row_bool_expr(schema, row, left, params)?
+                || eval_row_bool_expr(schema, row, right, params)?),
+            _ => {
+                let lv = eval_row_value_expr(schema, row, left, params)?;
+                let rv = eval_row_value_expr(schema, row, right, params)?;
+                if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                    return Ok(false);
+                }
+                let ord = cmp_values(&lv, &rv);
+                Ok(match op {
+                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ord == std::cmp::Ordering::Less,
+                    BinOp::Le => ord != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    BinOp::Ge => ord != std::cmp::Ordering::Less,
+                    _ => false,
+                })
+            }
+        },
+        _ => {
+            let v = eval_row_value_expr(schema, row, expr, params)?;
+            Ok(v.as_i64().unwrap_or(0) != 0)
+        }
+    }
+}
+
+pub fn exec_join_plan(
+    tables: &[Option<Table>],
+    base_table_idx: usize,
+    base_alias: &Option<String>,
+    joins: &[BoundJoin],
+    items: &[SelectItem],
+    selection: &Option<Expr>,
+    group_by: &[Expr],
+    having: &Option<Expr>,
+    order_by: &Option<OrderBy>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    distinct: bool,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let base_table = table_ref(tables, base_table_idx)?;
+    let mut schema = CombinedSchema::from_single(base_table_idx, base_table, base_alias.as_deref());
+
+    let mut current_rows: Vec<Row> = Vec::with_capacity(base_table.store.live_count);
+    let n = base_table.store.alive.len();
+    let mut s = 0;
+    while s < n {
+        if base_table.store.alive[s] != 0 {
+            current_rows.push(base_table.read_full_row(s));
+        }
+        s += 1;
+    }
+
+    let mut ji = 0;
+    while ji < joins.len() {
+        let j = &joins[ji];
+        let right_table = table_ref(tables, j.table_idx)?;
+        let right_alias = match &j.alias {
+            Some(a) => a.as_str(),
+            None => right_table.schema.name.as_str(),
+        };
+        let right_ncols = right_table.schema.columns.len();
+
+        let mut right_rows: Vec<Row> = Vec::with_capacity(right_table.store.live_count);
+        let rn = right_table.store.alive.len();
+        let mut rs = 0;
+        while rs < rn {
+            if right_table.store.alive[rs] != 0 {
+                right_rows.push(right_table.read_full_row(rs));
+            }
+            rs += 1;
+        }
+
+        let equi = detect_equi_join(&schema, right_table, right_alias, &j.on);
+        schema.append_table(j.table_idx, right_table, j.alias.as_deref());
+
+        let mut next_rows: Vec<Row> = Vec::new();
+        if let Some((lcol, rcol)) = equi {
+            let mut nbuckets: usize = 16;
+            while nbuckets < right_rows.len() * 2 {
+                nbuckets *= 2;
+            }
+            let mask = nbuckets - 1;
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nbuckets];
+            let mut r = 0;
+            while r < right_rows.len() {
+                let key = &right_rows[r][rcol];
+                if !matches!(key, Value::Null) {
+                    let b = (hash_value(key) as usize) & mask;
+                    buckets[b].push(r);
+                }
+                r += 1;
+            }
+
+            let mut l = 0;
+            while l < current_rows.len() {
+                let lrow = &current_rows[l];
+                let lkey = &lrow[lcol];
+                let mut matched = false;
+                if !matches!(lkey, Value::Null) {
+                    let b = (hash_value(lkey) as usize) & mask;
+                    let bucket = &buckets[b];
+                    let mut k = 0;
+                    while k < bucket.len() {
+                        let rrow = &right_rows[bucket[k]];
+                        if cmp_values(lkey, &rrow[rcol]) == std::cmp::Ordering::Equal {
+                            let mut combined = Vec::with_capacity(lrow.len() + right_ncols);
+                            combined.extend_from_slice(lrow);
+                            combined.extend_from_slice(rrow);
+                            next_rows.push(combined);
+                            matched = true;
+                        }
+                        k += 1;
+                    }
+                }
+                if !matched && j.kind == JoinKind::Left {
+                    let mut combined = Vec::with_capacity(lrow.len() + right_ncols);
+                    combined.extend_from_slice(lrow);
+                    let mut z = 0;
+                    while z < right_ncols {
+                        combined.push(Value::Null);
+                        z += 1;
+                    }
+                    next_rows.push(combined);
+                }
+                l += 1;
+            }
+        } else {
+            let mut l = 0;
+            while l < current_rows.len() {
+                let lrow = &current_rows[l];
+                let mut matched = false;
+                let mut r = 0;
+                while r < right_rows.len() {
+                    let mut combined = Vec::with_capacity(lrow.len() + right_ncols);
+                    combined.extend_from_slice(lrow);
+                    combined.extend_from_slice(&right_rows[r]);
+                    if eval_row_bool_expr(&schema, &combined, &j.on, params)? {
+                        next_rows.push(combined);
+                        matched = true;
+                    }
+                    r += 1;
+                }
+                if !matched && j.kind == JoinKind::Left {
+                    let mut combined = Vec::with_capacity(lrow.len() + right_ncols);
+                    combined.extend_from_slice(lrow);
+                    let mut z = 0;
+                    while z < right_ncols {
+                        combined.push(Value::Null);
+                        z += 1;
+                    }
+                    next_rows.push(combined);
+                }
+                l += 1;
+            }
+        }
+
+        current_rows = next_rows;
+        ji += 1;
+    }
+
+    if let Some(expr) = selection {
+        let mut filtered = Vec::with_capacity(current_rows.len());
+        let mut i = 0;
+        while i < current_rows.len() {
+            if eval_row_bool_expr(&schema, &current_rows[i], expr, params)? {
+                filtered.push(current_rows[i].clone());
+            }
+            i += 1;
+        }
+        current_rows = filtered;
+    }
+
+    let mut has_agg = false;
+    let mut ii = 0;
+    while ii < items.len() {
+        if matches!(items[ii], SelectItem::Aggregate { .. }) {
+            has_agg = true;
+            break;
+        }
+        ii += 1;
+    }
+    if !group_by.is_empty() || having.is_some() || has_agg {
+        return exec_group_by_rows(
+            &schema,
+            &current_rows,
+            group_by,
+            having,
+            items,
+            order_by,
+            distinct,
+            offset,
+            limit,
+            params,
+        );
+    }
+
+    if let Some(ob) = order_by {
+        let ocol = schema.resolve_col(ob.table.as_deref(), &ob.column)?;
+        let desc = ob.desc;
+        current_rows.sort_by(|a, b| {
+            let ord = cmp_values(&a[ocol], &b[ocol]);
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+
+    let mut proj_cols: Vec<usize> = Vec::new();
+    let mut col_names: Vec<String> = Vec::new();
+    let mut p = 0;
+    while p < items.len() {
+        match &items[p] {
+            SelectItem::Wildcard => {
+                let mut c = 0;
+                while c < schema.col_names.len() {
+                    proj_cols.push(c);
+                    col_names.push(schema.col_names[c].clone());
+                    c += 1;
+                }
+            }
+            SelectItem::TableWildcard(tq) => {
+                let (start, end) = schema.table_col_range(tq)?;
+                let mut c = start;
+                while c < end {
+                    proj_cols.push(c);
+                    col_names.push(schema.col_names[c].clone());
+                    c += 1;
+                }
+            }
+            SelectItem::Column(name) => {
+                let ci = schema.resolve_col(None, name)?;
+                proj_cols.push(ci);
+                col_names.push(schema.col_names[ci].clone());
+            }
+            SelectItem::QualifiedColumn { table, column } => {
+                let ci = schema.resolve_col(Some(table), column)?;
+                proj_cols.push(ci);
+                col_names.push(format!("{}.{}", table, column));
+            }
+            SelectItem::Aggregate { .. } => {}
+        }
+        p += 1;
+    }
+
+    let mut out_rows = Vec::with_capacity(current_rows.len());
+    let mut r = 0;
+    while r < current_rows.len() {
+        let mut out = Vec::with_capacity(proj_cols.len());
+        let mut c = 0;
+        while c < proj_cols.len() {
+            out.push(current_rows[r][proj_cols[c]].clone());
+            c += 1;
+        }
+        out_rows.push(out);
+        r += 1;
+    }
+
+    if distinct {
+        out_rows = deduplicate_rows(out_rows);
+    }
+    out_rows = apply_offset_limit(out_rows, offset, limit);
+
+    Ok(QueryResult::Rows {
+        columns: col_names,
+        rows: out_rows,
+    })
+}

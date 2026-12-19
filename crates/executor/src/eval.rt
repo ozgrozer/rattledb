@@ -1,9 +1,11 @@
 // Expression evaluation, column kernels, top-K selection, and read-only SELECT execution.
 
 use btree::{ColumnStore, IndexKeyKind};
-use sql_parser::{AggFunc, Assignment, BinOp, Expr, Literal};
+use sql_parser::{Assignment, BinOp, Expr, Literal};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
-use crate::plan::{BoundAgg, BulkIntUpdateOp, IntSource, Plan, table_ref};
+use crate::agg::{exec_group_by_single, run_aggregate};
+use crate::join::exec_join_plan;
+use crate::plan::{BulkIntUpdateOp, IntSource, Plan, table_ref};
 
 pub fn is_select_plan(plan: &Plan) -> bool {
     match plan {
@@ -15,6 +17,8 @@ pub fn is_select_plan(plan: &Plan) -> bool {
         | Plan::SelectIndexEq { .. }
         | Plan::SelectIndexRange { .. }
         | Plan::SelectIndexOrder { .. }
+        | Plan::SelectJoin { .. }
+        | Plan::SelectGroupBy { .. }
         | Plan::SelectFullScan { .. } => true,
         _ => false,
     }
@@ -346,203 +350,10 @@ pub fn exec_drain_select_plan(
                 _ => Ok((0, 0)),
             }
         }
-        _ => {
         _ => Ok((0, 0)),
     }
 }
 
-pub fn run_aggregate(
-    tables: &[Option<Table>],
-    table_idx: usize,
-    aggs: &[BoundAgg],
-    selection: &Option<Expr>,
-    params: &[ParamVal],
-) -> Result<Row, String> {
-    let table = table_ref(tables, table_idx)?;
-    let alive = &table.store.alive;
-    let n = alive.len();
-
-    // Fast path: unfiltered aggregates over contiguous integer columns
-    if selection.is_none() {
-        let mut out = Vec::with_capacity(aggs.len());
-        let mut a = 0;
-        while a < aggs.len() {
-            let agg = &aggs[a];
-            match agg.func {
-                AggFunc::CountAll => {
-                    out.push(Value::Integer(table.store.live_count as i64));
-                }
-                AggFunc::CountCol => {
-                    let col = agg.col.unwrap();
-                    let mut cnt: i64 = 0;
-                    let mut s = 0;
-                    while s < n {
-                        if alive[s] != 0 && !table.store.is_null(col, s) {
-                            cnt += 1;
-                        }
-                        s += 1;
-                    }
-                    out.push(Value::Integer(cnt));
-                }
-                AggFunc::Sum => {
-                    let col = agg.col.unwrap();
-                    if let Some(slice) = table.store.int_slice(col) {
-                        let sum = sum_int_column(slice, alive);
-                        out.push(Value::Integer(sum));
-                    } else if let Some(slice) = table.store.real_slice(col) {
-                        let mut sum: f64 = 0.0;
-                        let mut i = 0;
-                        while i < n {
-                            if alive[i] != 0 { sum += slice[i]; }
-                            i += 1;
-                        }
-                        out.push(Value::Real(sum));
-                    } else {
-                        out.push(Value::Null);
-                    }
-                }
-                AggFunc::Avg => {
-                    let col = agg.col.unwrap();
-                    let cnt = table.store.live_count;
-                    if cnt == 0 {
-                        out.push(Value::Null);
-                    } else if let Some(slice) = table.store.int_slice(col) {
-                        let sum = sum_int_column(slice, alive);
-                        out.push(Value::Real((sum as f64) / (cnt as f64)));
-                    } else if let Some(slice) = table.store.real_slice(col) {
-                        let mut sum: f64 = 0.0;
-                        let mut i = 0;
-                        while i < n {
-                            if alive[i] != 0 { sum += slice[i]; }
-                            i += 1;
-                        }
-                        out.push(Value::Real(sum / (cnt as f64)));
-                    } else {
-                        out.push(Value::Null);
-                    }
-                }
-                AggFunc::Min => {
-                    let col = agg.col.unwrap();
-                    if let Some(slice) = table.store.int_slice(col) {
-                        let mut best = i64::MAX;
-                        let mut found = false;
-                        let mut i = 0;
-                        while i < n {
-                            if alive[i] != 0 {
-                                if !found || slice[i] < best {
-                                    best = slice[i];
-                                    found = true;
-                                }
-                            }
-                            i += 1;
-                        }
-                        out.push(if found { Value::Integer(best) } else { Value::Null });
-                    } else {
-                        out.push(Value::Null);
-                    }
-                }
-                AggFunc::Max => {
-                    let col = agg.col.unwrap();
-                    if let Some(slice) = table.store.int_slice(col) {
-                        let mut best = i64::MIN;
-                        let mut found = false;
-                        let mut i = 0;
-                        while i < n {
-                            if alive[i] != 0 {
-                                if !found || slice[i] > best {
-                                    best = slice[i];
-                                    found = true;
-                                }
-                            }
-                            i += 1;
-                        }
-                        out.push(if found { Value::Integer(best) } else { Value::Null });
-                    } else {
-                        out.push(Value::Null);
-                    }
-                }
-            }
-            a += 1;
-        }
-        return Ok(out);
-    }
-
-    // General filtered aggregate
-    let expr = selection.as_ref().unwrap();
-    let mut counts = vec![0i64; aggs.len()];
-    let mut sums = vec![0i64; aggs.len()];
-    let mut mins = vec![i64::MAX; aggs.len()];
-    let mut maxs = vec![i64::MIN; aggs.len()];
-    let mut i = 0;
-    while i < n {
-        if alive[i] != 0 && eval_bool_expr(table, i, expr, params)? {
-            let mut a = 0;
-            while a < aggs.len() {
-                counts[a] += 1;
-                if let Some(col) = aggs[a].col {
-                    let v = read_col_i64(table, col, i);
-                    sums[a] = sums[a].wrapping_add(v);
-                    if v < mins[a] { mins[a] = v; }
-                    if v > maxs[a] { maxs[a] = v; }
-                }
-                a += 1;
-            }
-        }
-        i += 1;
-    }
-    let mut out = Vec::with_capacity(aggs.len());
-    let mut a = 0;
-    while a < aggs.len() {
-        match aggs[a].func {
-            AggFunc::CountAll | AggFunc::CountCol => out.push(Value::Integer(counts[a])),
-            AggFunc::Sum => out.push(if counts[a] > 0 { Value::Integer(sums[a]) } else { Value::Null }),
-            AggFunc::Avg => out.push(if counts[a] > 0 {
-                Value::Real((sums[a] as f64) / (counts[a] as f64))
-            } else {
-                Value::Null
-            }),
-            AggFunc::Min => out.push(if counts[a] > 0 { Value::Integer(mins[a]) } else { Value::Null }),
-            AggFunc::Max => out.push(if counts[a] > 0 { Value::Integer(maxs[a]) } else { Value::Null }),
-        }
-        a += 1;
-    }
-    Ok(out)
-}
-}
-
-/// 4-way unrolled accumulation over contiguous integer column (fast path for SUM/AVG).
-
-pub fn sum_int_column(slice: &[i64], alive: &[u8]) -> i64 {
-    let n = alive.len();
-    let mut s0: i64 = 0;
-    let mut s1: i64 = 0;
-    let mut s2: i64 = 0;
-    let mut s3: i64 = 0;
-    let mut i: usize = 0;
-    let n4 = n & !3;
-    while i < n4 {
-        let m0 = (alive[i] as i64).wrapping_neg();
-        let m1 = (alive[i + 1] as i64).wrapping_neg();
-        let m2 = (alive[i + 2] as i64).wrapping_neg();
-        let m3 = (alive[i + 3] as i64).wrapping_neg();
-        s0 = s0.wrapping_add(slice[i] & m0);
-        s1 = s1.wrapping_add(slice[i + 1] & m1);
-        s2 = s2.wrapping_add(slice[i + 2] & m2);
-        s3 = s3.wrapping_add(slice[i + 3] & m3);
-        i += 4;
-    }
-    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    while i < n {
-        if alive[i] != 0 {
-            total = total.wrapping_add(slice[i]);
-        }
-        i += 1;
-    }
-    total
-}
-
-/// Single-pass fixed-size top-K selection over a contiguous integer column.
-/// Avoids sorting 100k rows for ORDER BY col [ASC|DESC] LIMIT K.
 pub fn top_k_int_slots(table: &Table, order_col: usize, desc: bool, k: usize) -> Vec<usize> {
     let slice = table.store.int_slice(order_col).unwrap();
     let alive = &table.store.alive;

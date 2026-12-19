@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use sql_parser::{
     AggFunc, AlterTableStmt, BinOp, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt,
-    DropTableStmt, Expr, InsertStmt, OrderBy, SelectItem, SelectStmt, Statement, UpdateStmt,
+    DropTableStmt, Expr, InsertStmt, JoinKind, OrderBy, SelectItem, SelectStmt, Statement,
+    UpdateStmt,
 };
 use crate::catalog::{ParamVal, QueryResult, Table, Value};
+use crate::join::{CombinedSchema, detect_equi_join};
 use crate::eval::{
     match_bulk_int_update, match_col_int_between, match_col_int_cmp, match_int_source,
 };
@@ -48,6 +50,17 @@ pub struct BoundAgg {
     pub func: AggFunc,
     pub col: Option<usize>,
     pub name: String,
+}
+
+#[derive(Debug, Clone)]
+#[derive(Debug, Clone)]
+pub struct BoundJoin {
+    pub kind: JoinKind,
+    pub table_idx: usize,
+    pub table_name: String,
+    pub alias: Option<String>,
+    pub on: Expr,
+    pub uses_hash: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +147,31 @@ pub enum Plan {
         desc: bool,
         proj_cols: Vec<usize>,
         col_names: Vec<String>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
+    SelectJoin {
+        base_table_idx: usize,
+        base_alias: Option<String>,
+        joins: Vec<BoundJoin>,
+        items: Vec<SelectItem>,
+        selection: Option<Expr>,
+        group_by: Vec<Expr>,
+        having: Option<Expr>,
+        order_by: Option<OrderBy>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
+    SelectGroupBy {
+        table_idx: usize,
+        table_alias: Option<String>,
+        items: Vec<SelectItem>,
+        selection: Option<Expr>,
+        group_by: Vec<Expr>,
+        having: Option<Expr>,
+        order_by: Option<OrderBy>,
         limit: Option<usize>,
         offset: Option<usize>,
         distinct: bool,
@@ -291,6 +329,62 @@ fn bind_select(
 ) -> Result<Plan, String> {
     let table_idx = find_table_idx(table_names, &sel.table)?;
     let table = table_ref(tables, table_idx)?;
+
+    // Multi-table JOIN plan (hash join for equi-joins, nested-loop fallback)
+    if !sel.joins.is_empty() {
+        let mut schema = CombinedSchema::from_single(table_idx, table, sel.table_alias.as_deref());
+        let mut bound_joins = Vec::with_capacity(sel.joins.len());
+        let mut j = 0;
+        while j < sel.joins.len() {
+            let jc = &sel.joins[j];
+            let ridx = find_table_idx(table_names, &jc.table)?;
+            let rtable = table_ref(tables, ridx)?;
+            let ralias = match &jc.alias {
+                Some(a) => a.as_str(),
+                None => rtable.schema.name.as_str(),
+            };
+            let uses_hash = detect_equi_join(&schema, rtable, ralias, &jc.on).is_some();
+            schema.append_table(ridx, rtable, jc.alias.as_deref());
+            bound_joins.push(BoundJoin {
+                kind: jc.kind,
+                table_idx: ridx,
+                table_name: rtable.schema.name.clone(),
+                alias: jc.alias.clone(),
+                on: jc.on.clone(),
+                uses_hash,
+            });
+            j += 1;
+        }
+        return Ok(Plan::SelectJoin {
+            base_table_idx: table_idx,
+            base_alias: sel.table_alias,
+            joins: bound_joins,
+            items: sel.items,
+            selection: sel.selection,
+            group_by: sel.group_by,
+            having: sel.having,
+            order_by: sel.order_by,
+            limit: sel.limit,
+            offset: sel.offset,
+            distinct: sel.distinct,
+        });
+    }
+
+    // Single-table GROUP BY / HAVING plan
+    if !sel.group_by.is_empty() || sel.having.is_some() {
+        return Ok(Plan::SelectGroupBy {
+            table_idx,
+            table_alias: sel.table_alias,
+            items: sel.items,
+            selection: sel.selection,
+            group_by: sel.group_by,
+            having: sel.having,
+            order_by: sel.order_by,
+            limit: sel.limit,
+            offset: sel.offset,
+            distinct: sel.distinct,
+        });
+    }
 
     // Check if this is an aggregate query
     let mut has_agg = false;
@@ -690,6 +784,47 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
                 .unwrap_or(("?", "?"));
             let dir = if *desc { "DESC" } else { "ASC" };
             lines.push(format!("SCAN {} USING INDEX {} (ORDER BY {})", tname, iname, dir));
+        }
+        Plan::SelectJoin { base_table_idx, joins, group_by, having, order_by, distinct, .. } => {
+            let bname = table_ref(tables, *base_table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN {}", bname));
+            let mut j = 0;
+            while j < joins.len() {
+                let bj = &joins[j];
+                let algo = if bj.uses_hash { "HASH" } else { "NESTED LOOP" };
+                let kind = match bj.kind {
+                    JoinKind::Inner => "INNER JOIN",
+                    JoinKind::Left => "LEFT JOIN",
+                };
+                lines.push(format!("{} {} {}", algo, kind, bj.table_name));
+                j += 1;
+            }
+            if !group_by.is_empty() {
+                lines.push("HASH GROUP BY".to_string());
+            }
+            if having.is_some() {
+                lines.push("FILTER HAVING".to_string());
+            }
+            if order_by.is_some() {
+                lines.push("USE TEMP B-TREE FOR ORDER BY".to_string());
+            }
+            if *distinct {
+                lines.push("DEDUPLICATE DISTINCT ROWS".to_string());
+            }
+        }
+        Plan::SelectGroupBy { table_idx, having, order_by, distinct, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN {}", tname));
+            lines.push("HASH GROUP BY".to_string());
+            if having.is_some() {
+                lines.push("FILTER HAVING".to_string());
+            }
+            if order_by.is_some() {
+                lines.push("USE TEMP B-TREE FOR ORDER BY".to_string());
+            }
+            if *distinct {
+                lines.push("DEDUPLICATE DISTINCT ROWS".to_string());
+            }
         }
         Plan::SelectFullScan { table_idx, order_by, distinct, .. } => {
             let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
