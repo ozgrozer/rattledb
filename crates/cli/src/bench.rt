@@ -1,0 +1,687 @@
+// Head-to-head benchmark driver mirroring /workspace/rattledb/bench/sqlite_bench.c.
+// Runs the exact same 14 benchmarks across :memory:, WAL NORMAL, and WAL FULL.
+
+use std::fs::{create_dir_all, remove_file, write};
+use std::time::Instant;
+use executor::{Database, ParamVal, QueryResult, Value};
+use storage::DurabilityMode;
+
+const NROWS: i64 = 100_000;
+const DBDIR: &str = "/workspace/rattledb/bench/data";
+const SCHEMA: &str = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL)";
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new() -> Rng {
+        Rng {
+            state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+}
+
+struct BenchEntry {
+    name: &'static str,
+    desc: &'static str,
+    ops: i64,
+    reps: usize,
+    times_s: Vec<f64>,
+    rows_per_rep: usize,
+}
+
+impl BenchEntry {
+    fn stats(&self) -> (f64, f64, f64) {
+        let mut c = self.times_s.clone();
+        c.sort_by(|a, b| {
+            if a < b { std::cmp::Ordering::Less }
+            else if a > b { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        });
+        let n = c.len();
+        let median = if n % 2 == 1 {
+            c[n / 2]
+        } else {
+            0.5 * (c[n / 2 - 1] + c[n / 2])
+        };
+        (median, c[0], c[n - 1])
+    }
+}
+
+fn mode_name(m: DurabilityMode) -> &'static str {
+    match m {
+        DurabilityMode::Memory => "memory",
+        DurabilityMode::WalNormal => "wal_normal",
+        DurabilityMode::WalFull => "wal_full",
+    }
+}
+
+fn mode_desc(m: DurabilityMode) -> &'static str {
+    match m {
+        DurabilityMode::Memory => ":memory:",
+        DurabilityMode::WalNormal => "on-disk, journal_mode=WAL, synchronous=NORMAL",
+        DurabilityMode::WalFull => "on-disk, journal_mode=WAL, synchronous=FULL",
+    }
+}
+
+fn shuffled_ids(rng: &mut Rng) -> Vec<i64> {
+    let n = NROWS as usize;
+    let mut a = Vec::with_capacity(n);
+    let mut i: i64 = 0;
+    while i < NROWS {
+        a.push(i + 1);
+        i += 1;
+    }
+    let mut j = n - 1;
+    while j > 0 {
+        let k = (rng.next() % ((j + 1) as u64)) as usize;
+        a.swap(j, k);
+        j -= 1;
+    }
+    a
+}
+
+fn open_bench_db(mode: DurabilityMode) -> Result<Database, String> {
+    if mode == DurabilityMode::Memory {
+        return Ok(Database::open_memory());
+    }
+    let _ = create_dir_all(DBDIR);
+    let path = format!("{}/rattledb_bench_{}.db", DBDIR, mode_name(mode));
+    let wal_path = format!("{}-wal", path);
+    let _ = remove_file(&path);
+    let _ = remove_file(&wal_path);
+    Database::open_file(&path, mode)
+}
+
+fn fill_users(db: &mut Database, n: i64) -> Result<(), String> {
+    let ins = db.prepare("INSERT INTO users (id, name, email, score) VALUES (?, ?, ?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= n {
+        let name = format!("user_{:06}", i);
+        let email = format!("user_{:06}@example.com", i);
+        let score = (i * 7919) % 100_000;
+        db.exec_prepared_params(
+            &ins,
+            &[
+                ParamVal::Int(i),
+                ParamVal::Text(&name),
+                ParamVal::Text(&email),
+                ParamVal::Int(score),
+            ],
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn count_rows(db: &mut Database) -> Result<i64, String> {
+    match db.exec("SELECT COUNT(*) FROM users")? {
+        QueryResult::Rows { rows, .. } => {
+            if let Some(Value::Integer(n)) = rows.get(0).and_then(|r| r.get(0)) {
+                Ok(*n)
+            } else {
+                Err("COUNT(*) did not return integer".to_string())
+            }
+        }
+        _ => Err("COUNT(*) did not return rows".to_string()),
+    }
+}
+
+fn fresh_table(db: &mut Database) -> Result<(), String> {
+    db.exec("DROP TABLE IF EXISTS users")?;
+    db.exec(SCHEMA)?;
+    db.exec("BEGIN")?;
+    fill_users(db, NROWS)?;
+    db.exec("COMMIT")?;
+    Ok(())
+}
+
+pub fn run_benchmarks(only_mode: Option<DurabilityMode>, json_path: Option<&str>) -> Result<(), String> {
+    let modes = match only_mode {
+        Some(m) => vec![m],
+        None => vec![
+            DurabilityMode::Memory,
+            DurabilityMode::WalNormal,
+            DurabilityMode::WalFull,
+        ],
+    };
+
+    let mut json = String::new();
+    json.push_str("{
+  "engine": "RattleDB",
+  "nrows": 100000,
+  "modes": {
+");
+
+    let mut m_idx = 0;
+    while m_idx < modes.len() {
+        let mode = modes[m_idx];
+        let mode_json = run_mode(mode)?;
+        json.push_str(&mode_json);
+        if m_idx + 1 < modes.len() {
+            json.push_str(",
+");
+        } else {
+            json.push_str("
+");
+        }
+        m_idx += 1;
+    }
+
+    json.push_str("  }
+}
+");
+
+    if let Some(path) = json_path {
+        write(path, json.as_bytes()).map_err(|e| format!("failed to write {}: {:?}", path, e))?;
+        println!("
+Wrote benchmark JSON to {}", path);
+    }
+    Ok(())
+}
+
+fn run_mode(mode: DurabilityMode) -> Result<String, String> {
+    let mut rng = Rng::new();
+    let perm = shuffled_ids(&mut rng);
+    let mut db = open_bench_db(mode)?;
+    let mut benches: Vec<BenchEntry> = Vec::new();
+    let mut sink: i64 = 0;
+
+    // 1. CREATE TABLE (+ DROP outside timing)
+    {
+        let ops: i64 = 1000;
+        let reps: usize = 21;
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let mut i = 0;
+            while i < ops {
+                let sql = format!(
+                    "CREATE TABLE ct_{} (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL)",
+                    i
+                );
+                db.exec(&sql)?;
+                i += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64());
+            let mut i = 0;
+            while i < ops {
+                let sql = format!("DROP TABLE ct_{}", i);
+                db.exec(&sql)?;
+                i += 1;
+            }
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "create_table",
+            desc: "CREATE TABLE ct_N (...); matching DROP TABLE outside timer",
+            ops,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // 2. Single-row INSERT, autocommit
+    {
+        let n: i64 = match mode {
+            DurabilityMode::Memory => NROWS,
+            DurabilityMode::WalNormal => 20_000,
+            DurabilityMode::WalFull => 5_000,
+        };
+        let reps: usize = match mode {
+            DurabilityMode::Memory => 7,
+            DurabilityMode::WalNormal => 7,
+            DurabilityMode::WalFull => 9,
+        };
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            db.exec("DROP TABLE IF EXISTS users")?;
+            db.exec(SCHEMA)?;
+            let ins = db.prepare("INSERT INTO users (id, name, email, score) VALUES (?, ?, ?, ?)")?;
+            let t0 = Instant::now();
+            let mut i: i64 = 1;
+            while i <= n {
+                let name = format!("user_{:06}", i);
+                let email = format!("user_{:06}@example.com", i);
+                let score = (i * 7919) % 100_000;
+                db.exec_prepared_params(
+                    &ins,
+                    &[
+                        ParamVal::Int(i),
+                        ParamVal::Text(&name),
+                        ParamVal::Text(&email),
+                        ParamVal::Int(score),
+                    ],
+                )?;
+                i += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64());
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "insert_single_autocommit",
+            desc: "INSERT one row per implicit transaction (autocommit), prepared statement",
+            ops: n,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // 3. Bulk INSERT 100k in one transaction
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            db.exec("DROP TABLE IF EXISTS users")?;
+            db.exec(SCHEMA)?;
+            let t0 = Instant::now();
+            db.exec("BEGIN")?;
+            fill_users(&mut db, NROWS)?;
+            db.exec("COMMIT")?;
+            times.push(t0.elapsed().as_secs_f64());
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "insert_bulk_txn_100k",
+            desc: "BEGIN; INSERT 100,000 rows; COMMIT (prepared statement)",
+            ops: NROWS,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // Load fresh 100k table for read benchmarks
+    fresh_table(&mut db)?;
+    if count_rows(&mut db)? != NROWS {
+        return Err("fresh_table row count mismatch".to_string());
+    }
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    // 4. Point SELECT by PK, 100k random lookups
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let stmt = db.prepare("SELECT id, name, email, score FROM users WHERE id = ?")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut rows_rep: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            let mut seen: usize = 0;
+            let t0 = Instant::now();
+            let mut i = 0;
+            while i < perm.len() {
+                let (cnt, acc) = db.exec_prepared_drain(&stmt, &[ParamVal::Int(perm[i])])?;
+                seen += cnt;
+                sink = sink.wrapping_add(acc);
+                i += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64());
+            rows_rep = seen;
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_point_pk",
+            desc: "SELECT id, name, email, score FROM users WHERE id = ? ; 100,000 random ids",
+            ops: NROWS,
+            reps,
+            times_s: times,
+            rows_per_rep: rows_rep,
+        });
+    }
+
+    // 5. Range SELECT, 10,000 random 100-row ranges
+    {
+        let q: i64 = 10_000;
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let stmt = db.prepare("SELECT id, name, email, score FROM users WHERE id BETWEEN ? AND ?")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut rows_rep: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            let mut seen: usize = 0;
+            let t0 = Instant::now();
+            let mut i = 0;
+            while i < q {
+                let lo = 1 + (rng.next() % ((NROWS - 100) as u64)) as i64;
+                let (cnt, acc) =
+                    db.exec_prepared_drain(&stmt, &[ParamVal::Int(lo), ParamVal::Int(lo + 99)])?;
+                seen += cnt;
+                sink = sink.wrapping_add(acc);
+                i += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64());
+            rows_rep = seen;
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_range_100",
+            desc: "SELECT ... FROM users WHERE id BETWEEN ? AND ? ; 10,000 random 100-row ranges",
+            ops: q,
+            reps,
+            times_s: times,
+            rows_per_rep: rows_rep,
+        });
+    }
+
+    // 6. Filtered full-table SELECT (~10% match)
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 21 } else { 11 };
+        let stmt = db.prepare("SELECT id, name, email, score FROM users WHERE score > ?")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut rows_rep: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let (cnt, acc) = db.exec_prepared_drain(&stmt, &[ParamVal::Int(90_000)])?;
+            times.push(t0.elapsed().as_secs_f64());
+            rows_rep = cnt;
+            sink = sink.wrapping_add(acc);
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_filter_scan",
+            desc: "SELECT id, name, email, score FROM users WHERE score > ? ; full table scan, ~10% match",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: rows_rep,
+        });
+    }
+
+    // 6b. Full table scan, no filter
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 21 } else { 11 };
+        let stmt = db.prepare("SELECT id, name, email, score FROM users")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut rows_rep: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let (cnt, acc) = db.exec_prepared_drain(&stmt, &[])?;
+            times.push(t0.elapsed().as_secs_f64());
+            rows_rep = cnt;
+            sink = sink.wrapping_add(acc);
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_full_scan",
+            desc: "SELECT id, name, email, score FROM users ; full table scan, all 100,000 rows",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: rows_rep,
+        });
+    }
+
+    // 7. ORDER BY score DESC LIMIT 10
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 21 } else { 11 };
+        let stmt = db.prepare("SELECT id, name, score FROM users ORDER BY score DESC LIMIT 10")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut rows_rep: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let (cnt, acc) = db.exec_prepared_drain(&stmt, &[])?;
+            times.push(t0.elapsed().as_secs_f64());
+            rows_rep = cnt;
+            sink = sink.wrapping_add(acc);
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_order_limit10",
+            desc: "SELECT id, name, score FROM users ORDER BY score DESC LIMIT 10 ; no index on score",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: rows_rep,
+        });
+    }
+
+    // 8. Aggregation
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 21 } else { 11 };
+        let stmt = db.prepare("SELECT COUNT(*), SUM(score), AVG(score) FROM users")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let (_cnt, acc) = db.exec_prepared_drain(&stmt, &[])?;
+            times.push(t0.elapsed().as_secs_f64());
+            sink = sink.wrapping_add(acc);
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "select_aggregate",
+            desc: "SELECT COUNT(*), SUM(score), AVG(score) FROM users",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: 1,
+        });
+    }
+
+    // 9a. Single UPDATE by PK, autocommit
+    {
+        let n: i64 = match mode {
+            DurabilityMode::Memory => NROWS,
+            DurabilityMode::WalNormal => 20_000,
+            DurabilityMode::WalFull => 5_000,
+        };
+        let reps: usize = match mode {
+            DurabilityMode::Memory => 7,
+            DurabilityMode::WalNormal => 7,
+            DurabilityMode::WalFull => 9,
+        };
+        let stmt = db.prepare("UPDATE users SET score = ? WHERE id = ?")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            let mut i = 0;
+            while i < n as usize {
+                let id = perm[i];
+                let new_score = (id * 31 + r as i64) % 100_000;
+                db.exec_prepared_params(&stmt, &[ParamVal::Int(new_score), ParamVal::Int(id)])?;
+                i += 1;
+            }
+            times.push(t0.elapsed().as_secs_f64());
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "update_single_pk_autocommit",
+            desc: "UPDATE users SET score = ? WHERE id = ? ; one implicit txn per statement",
+            ops: n,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // 9b. Single UPDATE by PK, batched in one txn
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let stmt = db.prepare("UPDATE users SET score = ? WHERE id = ?")?;
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            let t0 = Instant::now();
+            db.exec("BEGIN")?;
+            let mut i = 0;
+            while i < perm.len() {
+                let id = perm[i];
+                let new_score = (id * 17 + r as i64) % 100_000;
+                db.exec_prepared_params(&stmt, &[ParamVal::Int(new_score), ParamVal::Int(id)])?;
+                i += 1;
+            }
+            db.exec("COMMIT")?;
+            times.push(t0.elapsed().as_secs_f64());
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "update_single_pk_batched",
+            desc: "BEGIN; 100,000 x UPDATE users SET score = ? WHERE id = ? ; COMMIT",
+            ops: NROWS,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // 10. Bulk UPDATE with WHERE (~50% of rows)
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let mut times = Vec::with_capacity(reps);
+        let mut changed: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            fresh_table(&mut db)?;
+            let stmt = db.prepare("UPDATE users SET score = score + 1 WHERE score < ?")?;
+            let t0 = Instant::now();
+            db.exec_prepared_params(&stmt, &[ParamVal::Int(50_000)])?;
+            times.push(t0.elapsed().as_secs_f64());
+            changed = db.last_changes;
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "update_bulk_where",
+            desc: "UPDATE users SET score = score + 1 WHERE score < ? ; ~50% of rows",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: changed,
+        });
+    }
+
+    // 11a. Single DELETE by PK, batched in one txn
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let mut times = Vec::with_capacity(reps);
+        let mut r = 0;
+        while r < reps {
+            fresh_table(&mut db)?;
+            let stmt = db.prepare("DELETE FROM users WHERE id = ?")?;
+            let t0 = Instant::now();
+            db.exec("BEGIN")?;
+            let mut i = 0;
+            while i < perm.len() {
+                db.exec_prepared_params(&stmt, &[ParamVal::Int(perm[i])])?;
+                i += 1;
+            }
+            db.exec("COMMIT")?;
+            times.push(t0.elapsed().as_secs_f64());
+            if count_rows(&mut db)? != 0 {
+                return Err("delete_single_pk_batched left rows behind".to_string());
+            }
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "delete_single_pk_batched",
+            desc: "BEGIN; 100,000 x DELETE FROM users WHERE id = ? ; COMMIT",
+            ops: NROWS,
+            reps,
+            times_s: times,
+            rows_per_rep: 0,
+        });
+    }
+
+    // 11b. Bulk DELETE with WHERE (~50% of rows)
+    {
+        let reps: usize = if mode == DurabilityMode::Memory { 7 } else { 5 };
+        let mut times = Vec::with_capacity(reps);
+        let mut changed: usize = 0;
+        let mut r = 0;
+        while r < reps {
+            fresh_table(&mut db)?;
+            let stmt = db.prepare("DELETE FROM users WHERE score < ?")?;
+            let t0 = Instant::now();
+            db.exec_prepared_params(&stmt, &[ParamVal::Int(50_000)])?;
+            times.push(t0.elapsed().as_secs_f64());
+            changed = db.last_changes;
+            r += 1;
+        }
+        benches.push(BenchEntry {
+            name: "delete_bulk_where",
+            desc: "DELETE FROM users WHERE score < ? ; ~50% of rows",
+            ops: 1,
+            reps,
+            times_s: times,
+            rows_per_rep: changed,
+        });
+    }
+
+    // Print table and build JSON matching sqlite_bench.c
+    println!("
+== {} ({}) [sink={}]", mode_name(mode), mode_desc(mode), sink);
+    println!(
+        "{:<30} {:>10} {:>5} {:>12} {:>12} {:>14} {:>12}",
+        "benchmark", "ops", "reps", "median_ms", "ops_per_sec", "us_per_op", "best_ms"
+    );
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "    "{}": {{
+      "description": "{}",
+      "results": [
+",
+        mode_name(mode),
+        mode_desc(mode)
+    ));
+
+    let mut i = 0;
+    while i < benches.len() {
+        let b = &benches[i];
+        let (med, best, worst) = b.stats();
+        let safe_med = if med > 0.0 { med } else { 1e-9 };
+        let ops_s = (b.ops as f64) / safe_med;
+        let us = safe_med * 1e6 / (b.ops as f64);
+
+        println!(
+            "{:<30} {:>10} {:>5} {:>12.3} {:>12.1} {:>14.3} {:>12.3}",
+            b.name,
+            b.ops,
+            b.reps,
+            med * 1000.0,
+            ops_s,
+            us,
+            best * 1000.0
+        );
+
+        let comma = if i + 1 < benches.len() { "," } else { "" };
+        out.push_str(&format!(
+            "        {{"name": "{}", "description": "{}", "ops": {}, "reps": {}, "rows_per_rep": {}, "median_ms": {:.6}, "best_ms": {:.6}, "worst_ms": {:.6}, "ops_per_sec": {:.3}, "us_per_op": {:.6}}}{}
+",
+            b.name,
+            b.desc,
+            b.ops,
+            b.reps,
+            b.rows_per_rep,
+            med * 1000.0,
+            best * 1000.0,
+            worst * 1000.0,
+            ops_s,
+            us,
+            comma
+        ));
+        i += 1;
+    }
+
+    out.push_str("      ]
+    }");
+    Ok(out)
+}

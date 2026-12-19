@@ -1,8 +1,209 @@
 #![targets("x86_64-linux")]
+#![dialect(Rust)]
 
-// cli: REPL / script runner and the in-process benchmark driver hooks that
-// mirror bench/sqlite_bench.c. Skeleton: to be implemented.
+// cli: interactive/script SQL runner, correctness test runner (--test),
+// and 14-benchmark head-to-head driver (--bench).
+
+pub mod bench;
+
+use std::env;
+use std::io;
+use std::process;
+use executor::{Database, QueryResult, run_all_tests};
+use sql_parser::parse_script;
+use storage::DurabilityMode;
 
 pub fn page_size() -> usize {
     executor::page_size()
+}
+
+pub fn run_cli() {
+    let args: Vec<String> = env::args().collect();
+    let mut db_path: Option<String> = None;
+    let mut sql_cmd: Option<String> = None;
+    let mut run_tests = false;
+    let mut run_bench = false;
+    let mut bench_mode: Option<DurabilityMode> = None;
+    let mut bench_json: Option<String> = None;
+
+    let mut i: usize = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--test" => {
+                run_tests = true;
+                i += 1;
+            }
+            "--bench" => {
+                run_bench = true;
+                i += 1;
+            }
+            "--bench-mode" => {
+                if i + 1 < args.len() {
+                    bench_mode = match args[i + 1].as_str() {
+                        "memory" => Some(DurabilityMode::Memory),
+                        "wal_normal" => Some(DurabilityMode::WalNormal),
+                        "wal_full" => Some(DurabilityMode::WalFull),
+                        other => {
+                            eprintln!("unknown bench mode: {}", other);
+                            process::exit(1);
+                        }
+                    };
+                    i += 2;
+                } else {
+                    eprintln!("--bench-mode requires an argument");
+                    process::exit(1);
+                }
+            }
+            "--bench-json" => {
+                if i + 1 < args.len() {
+                    bench_json = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    eprintln!("--bench-json requires a file path");
+                    process::exit(1);
+                }
+            }
+            "--db" => {
+                if i + 1 < args.len() {
+                    db_path = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    eprintln!("--db requires a file path");
+                    process::exit(1);
+                }
+            }
+            "-c" => {
+                if i + 1 < args.len() {
+                    sql_cmd = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    eprintln!("-c requires a SQL string");
+                    process::exit(1);
+                }
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return;
+            }
+            _ => {
+                eprintln!("unknown argument: {}", arg);
+                print_usage();
+                process::exit(1);
+            }
+        }
+    }
+
+    if run_tests {
+        match run_all_tests() {
+            Ok(n) => {
+                println!("RattleDB SQL test suite: {}/{} test groups PASSED", n, n);
+            }
+            Err(e) => {
+                eprintln!("RattleDB SQL test suite FAILED: {}", e);
+                process::exit(1);
+            }
+        }
+        if !run_bench && sql_cmd.is_none() {
+            return;
+        }
+    }
+
+    if run_bench {
+        let json_ref = bench_json.as_deref();
+        if let Err(e) = bench::run_benchmarks(bench_mode, json_ref) {
+            eprintln!("benchmark error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    let mut db = match db_path {
+        Some(ref p) => match Database::open_file(p, DurabilityMode::WalNormal) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("failed to open database: {}", e);
+                process::exit(1);
+            }
+        },
+        None => Database::open_memory(),
+    };
+
+    if let Some(script) = sql_cmd {
+        if let Err(e) = exec_script(&mut db, &script) {
+            eprintln!("error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    // Interactive / piped stdin SQL runner
+    println!("RattleDB v0.1 (x86-64 Linux) — type SQL statements or .exit");
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == ".exit" || trimmed == ".quit" {
+                    break;
+                }
+                if let Err(e) = exec_script(&mut db, trimmed) {
+                    eprintln!("error: {}", e);
+                }
+            }
+            Err(e) => {
+                eprintln!("stdin error: {:?}", e);
+                break;
+            }
+        }
+    }
+}
+
+fn exec_script(db: &mut Database, script: &str) -> Result<(), String> {
+    let stmts = parse_script(script).map_err(|e| format!("parse error at {}: {}", e.pos, e.message))?;
+    for stmt in stmts {
+        let res = db.exec_statement(stmt)?;
+        print_result(&res);
+    }
+    Ok(())
+}
+
+fn print_result(res: &QueryResult) {
+    match res {
+        QueryResult::Ok => {}
+        QueryResult::Affected(n) => {
+            println!("({} row(s) affected)", n);
+        }
+        QueryResult::Rows { columns, rows } => {
+            println!("{}", columns.join(" | "));
+            let mut i = 0;
+            while i < rows.len() {
+                let mut cells = Vec::with_capacity(rows[i].len());
+                let mut c = 0;
+                while c < rows[i].len() {
+                    cells.push(rows[i][c].display_string());
+                    c += 1;
+                }
+                println!("{}", cells.join(" | "));
+                i += 1;
+            }
+        }
+    }
+}
+
+fn print_usage() {
+    println!("Usage: rattledb [OPTIONS]");
+    println!("  --test                      Run the full SQL correctness test suite");
+    println!("  --bench                     Run the 14 SQLite-comparison benchmarks");
+    println!("  --bench-mode <mode>         Run one mode: memory | wal_normal | wal_full");
+    println!("  --bench-json <path>         Write benchmark results to a JSON file");
+    println!("  --db <path>                 Open an on-disk database file");
+    println!("  -c <sql>                    Execute SQL statements and exit");
+    println!("  -h, --help                  Show this help");
 }

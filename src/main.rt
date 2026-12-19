@@ -1,3 +1,6 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
 fn main() {
-    let _ = cli::page_size();
+    cli::run_cli();
 }
