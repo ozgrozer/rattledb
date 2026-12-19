@@ -1,0 +1,263 @@
+// Fast single-pass ASCII SQL tokenizer.
+
+use crate::ast::ParseError;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Keywords
+    Create,
+    Drop,
+    Table,
+    If,
+    Not,
+    Exists,
+    Primary,
+    Key,
+    Null,
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Insert,
+    Into,
+    Values,
+    Select,
+    From,
+    Where,
+    And,
+    Or,
+    Between,
+    Order,
+    By,
+    Asc,
+    Desc,
+    Limit,
+    Update,
+    Set,
+    Delete,
+    Begin,
+    Commit,
+    Rollback,
+    Transaction,
+    Pragma,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+
+    // Identifiers and literals
+    Ident(String),
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(String),
+
+    // Punctuation & operators
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Star,
+    Question,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Slash,
+
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub pos: usize,
+}
+
+pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i: usize = 0;
+    let mut tokens: Vec<Token> = Vec::with_capacity(len / 4 + 8);
+
+    while i < len {
+        let b = bytes[i];
+        // Skip whitespace
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        // Skip -- line comments
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let start = i;
+        match b {
+            b'(' => { tokens.push(Token { kind: TokenKind::LParen, pos: start }); i += 1; }
+            b')' => { tokens.push(Token { kind: TokenKind::RParen, pos: start }); i += 1; }
+            b',' => { tokens.push(Token { kind: TokenKind::Comma, pos: start }); i += 1; }
+            b';' => { tokens.push(Token { kind: TokenKind::Semicolon, pos: start }); i += 1; }
+            b'*' => { tokens.push(Token { kind: TokenKind::Star, pos: start }); i += 1; }
+            b'?' => { tokens.push(Token { kind: TokenKind::Question, pos: start }); i += 1; }
+            b'+' => { tokens.push(Token { kind: TokenKind::Plus, pos: start }); i += 1; }
+            b'-' => { tokens.push(Token { kind: TokenKind::Minus, pos: start }); i += 1; }
+            b'/' => { tokens.push(Token { kind: TokenKind::Slash, pos: start }); i += 1; }
+            b'=' => { tokens.push(Token { kind: TokenKind::Eq, pos: start }); i += 1; }
+            b'!' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    tokens.push(Token { kind: TokenKind::Ne, pos: start });
+                    i += 2;
+                } else {
+                    return Err(ParseError::new(start, "unexpected '!'".to_string()));
+                }
+            }
+            b'<' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    tokens.push(Token { kind: TokenKind::Le, pos: start });
+                    i += 2;
+                } else if i + 1 < len && bytes[i + 1] == b'>' {
+                    tokens.push(Token { kind: TokenKind::Ne, pos: start });
+                    i += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Lt, pos: start });
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    tokens.push(Token { kind: TokenKind::Ge, pos: start });
+                    i += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Gt, pos: start });
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            s.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        s.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(ParseError::new(start, "unterminated string literal".to_string()));
+                }
+                tokens.push(Token { kind: TokenKind::StrLit(s), pos: start });
+            }
+            b'0'..=b'9' => {
+                let mut is_float = false;
+                while i < len && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1] >= b'0' && bytes[i + 1] <= b'9' {
+                    is_float = true;
+                    i += 1;
+                    while i < len && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                        i += 1;
+                    }
+                }
+                let slice = &input[start..i];
+                if is_float {
+                    match slice.parse::<f64>() {
+                        Ok(v) => tokens.push(Token { kind: TokenKind::FloatLit(v), pos: start }),
+                        Err(_) => return Err(ParseError::new(start, format!("invalid float literal: {}", slice))),
+                    }
+                } else {
+                    match slice.parse::<i64>() {
+                        Ok(v) => tokens.push(Token { kind: TokenKind::IntLit(v), pos: start }),
+                        Err(_) => return Err(ParseError::new(start, format!("invalid integer literal: {}", slice))),
+                    }
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                while i < len && is_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+                let word = &input[start..i];
+                let kind = keyword_or_ident(word);
+                tokens.push(Token { kind, pos: start });
+            }
+            _ => {
+                return Err(ParseError::new(start, format!("unexpected character '{}'", b as char)));
+            }
+        }
+    }
+
+    tokens.push(Token { kind: TokenKind::Eof, pos: len });
+    Ok(tokens)
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_'
+}
+
+fn keyword_or_ident(word: &str) -> TokenKind {
+    let upper = word.to_ascii_uppercase();
+    match upper.as_str() {
+        "CREATE" => TokenKind::Create,
+        "DROP" => TokenKind::Drop,
+        "TABLE" => TokenKind::Table,
+        "IF" => TokenKind::If,
+        "NOT" => TokenKind::Not,
+        "EXISTS" => TokenKind::Exists,
+        "PRIMARY" => TokenKind::Primary,
+        "KEY" => TokenKind::Key,
+        "NULL" => TokenKind::Null,
+        "INTEGER" | "INT" | "BIGINT" => TokenKind::Integer,
+        "REAL" | "FLOAT" | "DOUBLE" => TokenKind::Real,
+        "TEXT" | "VARCHAR" => TokenKind::Text,
+        "BLOB" => TokenKind::Blob,
+        "INSERT" => TokenKind::Insert,
+        "INTO" => TokenKind::Into,
+        "VALUES" => TokenKind::Values,
+        "SELECT" => TokenKind::Select,
+        "FROM" => TokenKind::From,
+        "WHERE" => TokenKind::Where,
+        "AND" => TokenKind::And,
+        "OR" => TokenKind::Or,
+        "BETWEEN" => TokenKind::Between,
+        "ORDER" => TokenKind::Order,
+        "BY" => TokenKind::By,
+        "ASC" => TokenKind::Asc,
+        "DESC" => TokenKind::Desc,
+        "LIMIT" => TokenKind::Limit,
+        "UPDATE" => TokenKind::Update,
+        "SET" => TokenKind::Set,
+        "DELETE" => TokenKind::Delete,
+        "BEGIN" => TokenKind::Begin,
+        "COMMIT" => TokenKind::Commit,
+        "ROLLBACK" => TokenKind::Rollback,
+        "TRANSACTION" => TokenKind::Transaction,
+        "PRAGMA" => TokenKind::Pragma,
+        "COUNT" => TokenKind::Count,
+        "SUM" => TokenKind::Sum,
+        "AVG" => TokenKind::Avg,
+        "MIN" => TokenKind::Min,
+        "MAX" => TokenKind::Max,
+        _ => TokenKind::Ident(word.to_string()),
+    }
+}
