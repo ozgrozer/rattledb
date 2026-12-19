@@ -1,0 +1,2109 @@
+// Direct specialized SQL query executor (no bytecode VM overhead).
+
+use std::collections::HashMap;
+use btree::ColumnStore;
+use sql_parser::{
+    AggFunc, Assignment, BinOp, CreateTableStmt, DeleteStmt, DropTableStmt, Expr, InsertStmt,
+    Literal, OrderBy, SelectItem, SelectStmt, Statement, UpdateStmt, parse_sql,
+};
+use storage::{
+    DurabilityMode, Pager, Wal, WalRecordKind, write_i64_le, write_u32_le,
+};
+use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
+
+#[derive(Debug, Clone)]
+pub struct PreparedStmt {
+    pub plan: Plan,
+}
+
+#[derive(Debug, Clone)]
+pub enum IntSource {
+    Const(i64),
+    Param(usize),
+}
+
+impl IntSource {
+    fn eval(&self, params: &[ParamVal]) -> Result<i64, String> {
+        match self {
+            IntSource::Const(v) => Ok(*v),
+            IntSource::Param(idx) => {
+                if *idx >= params.len() {
+                    return Err(format!("missing parameter ?{}", idx + 1));
+                }
+                params[*idx]
+                    .as_i64()
+                    .ok_or_else(|| format!("parameter ?{} is not an integer", idx + 1))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BulkIntUpdateOp {
+    Set(IntSource),
+    AddSelf(IntSource),
+    SubSelf(IntSource),
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundAgg {
+    pub func: AggFunc,
+    pub col: Option<usize>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Plan {
+    CreateTable(CreateTableStmt),
+    DropTable(DropTableStmt),
+    Begin,
+    Commit,
+    Rollback,
+    Pragma {
+        name: String,
+        value: Option<String>,
+    },
+    Insert {
+        table_idx: usize,
+        table_name: String,
+        col_map: Vec<usize>,
+        values: Vec<Expr>,
+    },
+    SelectPointPk {
+        table_idx: usize,
+        pk_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectRangePk {
+        table_idx: usize,
+        lo_src: IntSource,
+        hi_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectIntFilter {
+        table_idx: usize,
+        filter_col: usize,
+        op: BinOp,
+        rhs_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectTopKInt {
+        table_idx: usize,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectAggregate {
+        table_idx: usize,
+        aggs: Vec<BoundAgg>,
+        selection: Option<Expr>,
+    },
+    SelectFullScan {
+        table_idx: usize,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+        selection: Option<Expr>,
+        order_by: Option<(usize, bool)>,
+        limit: Option<usize>,
+    },
+    UpdatePointPkInt {
+        table_idx: usize,
+        table_name: String,
+        pk_src: IntSource,
+        target_col: usize,
+        val_src: IntSource,
+    },
+    UpdateBulkIntWhere {
+        table_idx: usize,
+        table_name: String,
+        target_col: usize,
+        update_op: BulkIntUpdateOp,
+        filter_col: usize,
+        filter_op: BinOp,
+        rhs_src: IntSource,
+    },
+    UpdateGeneral {
+        table_idx: usize,
+        table_name: String,
+        assignments: Vec<(usize, Expr)>,
+        selection: Option<Expr>,
+    },
+    DeletePointPk {
+        table_idx: usize,
+        table_name: String,
+        pk_src: IntSource,
+    },
+    DeleteBulkIntWhere {
+        table_idx: usize,
+        table_name: String,
+        filter_col: usize,
+        filter_op: BinOp,
+        rhs_src: IntSource,
+    },
+    DeleteGeneral {
+        table_idx: usize,
+        table_name: String,
+        selection: Option<Expr>,
+    },
+}
+
+pub struct Database {
+    pub tables: Vec<Option<Table>>,
+    pub table_names: HashMap<String, usize>,
+    pub pager: Pager,
+    pub wal: Wal,
+    pub in_txn: bool,
+    undo_log: Vec<UndoEntry>,
+    pub last_changes: usize,
+    wal_scratch: Vec<u8>,
+}
+
+impl Database {
+    pub fn open_memory() -> Database {
+        Database {
+            tables: Vec::new(),
+            table_names: HashMap::new(),
+            pager: Pager::open_memory(1024),
+            wal: Wal::open_memory(),
+            in_txn: false,
+            undo_log: Vec::new(),
+            last_changes: 0,
+            wal_scratch: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn open_file(path: &str, mode: DurabilityMode) -> Result<Database, String> {
+        let pager = Pager::open_file(path, mode, 4096)
+            .map_err(|e| format!("failed to open db file {}: {:?}", path, e))?;
+        let wal = Wal::open_file(path, mode)
+            .map_err(|e| format!("failed to open wal file {}: {:?}", path, e))?;
+        Ok(Database {
+            tables: Vec::new(),
+            table_names: HashMap::new(),
+            pager,
+            wal,
+            in_txn: false,
+            undo_log: Vec::new(),
+            last_changes: 0,
+            wal_scratch: Vec::with_capacity(256),
+        })
+    }
+
+    pub fn exec(&mut self, sql: &str) -> Result<QueryResult, String> {
+        let stmt = self.prepare(sql)?;
+        self.exec_prepared_params(&stmt, &[])
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStmt, String> {
+        let ast = parse_sql(sql).map_err(|e| format!("parse error at {}: {}", e.pos, e.message))?;
+        let plan = self.bind_statement(ast)?;
+        Ok(PreparedStmt { plan })
+    }
+
+    fn find_table_idx(&self, name: &str) -> Result<usize, String> {
+        let key = name.to_ascii_lowercase();
+        self.table_names
+            .get(&key)
+            .copied()
+            .ok_or_else(|| format!("no such table: {}", name))
+    }
+
+    fn table_ref(&self, idx: usize) -> Result<&Table, String> {
+        self.tables
+            .get(idx)
+            .and_then(|t| t.as_ref())
+            .ok_or_else(|| "table was dropped".to_string())
+    }
+
+    fn table_mut(&mut self, idx: usize) -> Result<&mut Table, String> {
+        self.tables
+            .get_mut(idx)
+            .and_then(|t| t.as_mut())
+            .ok_or_else(|| "table was dropped".to_string())
+    }
+
+    fn bind_statement(&self, stmt: Statement) -> Result<Plan, String> {
+        match stmt {
+            Statement::CreateTable(c) => Ok(Plan::CreateTable(c)),
+            Statement::DropTable(d) => Ok(Plan::DropTable(d)),
+            Statement::Begin => Ok(Plan::Begin),
+            Statement::Commit => Ok(Plan::Commit),
+            Statement::Rollback => Ok(Plan::Rollback),
+            Statement::Pragma { name, value } => Ok(Plan::Pragma { name, value }),
+            Statement::Insert(ins) => self.bind_insert(ins),
+            Statement::Select(sel) => self.bind_select(sel),
+            Statement::Update(upd) => self.bind_update(upd),
+            Statement::Delete(del) => self.bind_delete(del),
+        }
+    }
+
+    fn bind_insert(&self, ins: InsertStmt) -> Result<Plan, String> {
+        let table_idx = self.find_table_idx(&ins.table)?;
+        let table = self.table_ref(table_idx)?;
+        let ncols = table.schema.columns.len();
+
+        let col_map = match ins.columns {
+            Some(cols) => {
+                let mut map = Vec::with_capacity(cols.len());
+                let mut i = 0;
+                while i < cols.len() {
+                    let ci = table
+                        .schema
+                        .col_index(&cols[i])
+                        .ok_or_else(|| format!("no such column: {}", cols[i]))?;
+                    map.push(ci);
+                    i += 1;
+                }
+                map
+            }
+            None => {
+                let mut map = Vec::with_capacity(ncols);
+                let mut i = 0;
+                while i < ncols {
+                    map.push(i);
+                    i += 1;
+                }
+                map
+            }
+        };
+
+        if col_map.len() != ins.values.len() {
+            return Err(format!(
+                "INSERT column count ({}) does not match value count ({})",
+                col_map.len(),
+                ins.values.len()
+            ));
+        }
+
+        Ok(Plan::Insert {
+            table_idx,
+            table_name: table.schema.name.clone(),
+            col_map,
+            values: ins.values,
+        })
+    }
+
+    fn bind_select(&self, sel: SelectStmt) -> Result<Plan, String> {
+        let table_idx = self.find_table_idx(&sel.table)?;
+        let table = self.table_ref(table_idx)?;
+
+        // Check if this is an aggregate query
+        let mut has_agg = false;
+        let mut i = 0;
+        while i < sel.items.len() {
+            if let SelectItem::Aggregate { .. } = sel.items[i] {
+                has_agg = true;
+                break;
+            }
+            i += 1;
+        }
+        if has_agg {
+            let mut aggs = Vec::with_capacity(sel.items.len());
+            let mut j = 0;
+            while j < sel.items.len() {
+                match &sel.items[j] {
+                    SelectItem::Aggregate { func, col } => {
+                        let col_idx = match col {
+                            Some(c) => Some(
+                                table
+                                    .schema
+                                    .col_index(c)
+                                    .ok_or_else(|| format!("no such column: {}", c))?,
+                            ),
+                            None => None,
+                        };
+                        let label = match col {
+                            Some(c) => format!("{:?}({})", func, c),
+                            None => "COUNT(*)".to_string(),
+                        };
+                        aggs.push(BoundAgg {
+                            func: *func,
+                            col: col_idx,
+                            name: label,
+                        });
+                    }
+                    _ => return Err("cannot mix aggregates and plain columns without GROUP BY".to_string()),
+                }
+                j += 1;
+            }
+            return Ok(Plan::SelectAggregate {
+                table_idx,
+                aggs,
+                selection: sel.selection,
+            });
+        }
+
+        // Resolve projection columns
+        let mut proj_cols = Vec::new();
+        let mut col_names = Vec::new();
+        let mut k = 0;
+        while k < sel.items.len() {
+            match &sel.items[k] {
+                SelectItem::Wildcard => {
+                    let mut c = 0;
+                    while c < table.schema.columns.len() {
+                        proj_cols.push(c);
+                        col_names.push(table.schema.columns[c].name.clone());
+                        c += 1;
+                    }
+                }
+                SelectItem::Column(name) => {
+                    let ci = table
+                        .schema
+                        .col_index(name)
+                        .ok_or_else(|| format!("no such column: {}", name))?;
+                    proj_cols.push(ci);
+                    col_names.push(table.schema.columns[ci].name.clone());
+                }
+                SelectItem::Aggregate { .. } => {}
+            }
+            k += 1;
+        }
+
+        let order_bound: Option<(usize, bool)> = match sel.order_by {
+            Some(OrderBy { column, desc }) => {
+                let ci = table
+                    .schema
+                    .col_index(&column)
+                    .ok_or_else(|| format!("no such column in ORDER BY: {}", column))?;
+                Some((ci, desc))
+            }
+            None => None,
+        };
+
+        // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE
+        if sel.selection.is_none() {
+            if let (Some((ocol, desc)), Some(limit)) = (order_bound, sel.limit) {
+                if table.store.int_slice(ocol).is_some() && limit > 0 && limit <= 1024 {
+                    return Ok(Plan::SelectTopKInt {
+                        table_idx,
+                        order_col: ocol,
+                        desc,
+                        limit,
+                        proj_cols,
+                        col_names,
+                    });
+                }
+            }
+        }
+
+        // Fast paths when no ORDER BY / LIMIT
+        if order_bound.is_none() && sel.limit.is_none() {
+            if let Some(ref expr) = sel.selection {
+                // Fast path 2: WHERE pk = ? / const
+                if let Some(pk_col) = table.schema.pk_col {
+                    if let Some((col_idx, BinOp::Eq, src)) = match_col_int_cmp(table, expr) {
+                        if col_idx == pk_col {
+                            return Ok(Plan::SelectPointPk {
+                                table_idx,
+                                pk_src: src,
+                                proj_cols,
+                                col_names,
+                            });
+                        }
+                    }
+                    // Fast path 3: WHERE pk BETWEEN lo AND hi
+                    if let Some((col_idx, lo_src, hi_src)) = match_col_int_between(table, expr) {
+                        if col_idx == pk_col {
+                            return Ok(Plan::SelectRangePk {
+                                table_idx,
+                                lo_src,
+                                hi_src,
+                                proj_cols,
+                                col_names,
+                            });
+                        }
+                    }
+                }
+                // Fast path 4: WHERE int_col <op> ? / const
+                if let Some((col_idx, op, src)) = match_col_int_cmp(table, expr) {
+                    if table.store.int_slice(col_idx).is_some() {
+                        return Ok(Plan::SelectIntFilter {
+                            table_idx,
+                            filter_col: col_idx,
+                            op,
+                            rhs_src: src,
+                            proj_cols,
+                            col_names,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(Plan::SelectFullScan {
+            table_idx,
+            proj_cols,
+            col_names,
+            selection: sel.selection,
+            order_by: order_bound,
+            limit: sel.limit,
+        })
+    }
+
+    fn bind_update(&self, upd: UpdateStmt) -> Result<Plan, String> {
+        let table_idx = self.find_table_idx(&upd.table)?;
+        let table = self.table_ref(table_idx)?;
+
+        let mut bound_assigns: Vec<(usize, Expr)> = Vec::with_capacity(upd.assignments.len());
+        let mut i = 0;
+        while i < upd.assignments.len() {
+            let Assignment { column, value } = &upd.assignments[i];
+            let ci = table
+                .schema
+                .col_index(column)
+                .ok_or_else(|| format!("no such column: {}", column))?;
+            bound_assigns.push((ci, value.clone()));
+            i += 1;
+        }
+
+        // Fast paths for single-column integer UPDATE
+        if bound_assigns.len() == 1 {
+            let target_col = bound_assigns[0].0;
+            let val_expr = &bound_assigns[0].1;
+            if table.store.int_slice(target_col).is_some() {
+                if let Some(ref sel) = upd.selection {
+                    // Fast path 1: UPDATE t SET int_col = ? WHERE pk = ?
+                    if let Some(pk_col) = table.schema.pk_col {
+                        if let Some((fcol, BinOp::Eq, pk_src)) = match_col_int_cmp(table, sel) {
+                            if fcol == pk_col {
+                                if let Some(val_src) = match_int_source(val_expr) {
+                                    return Ok(Plan::UpdatePointPkInt {
+                                        table_idx,
+                                        table_name: table.schema.name.clone(),
+                                        pk_src,
+                                        target_col,
+                                        val_src,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Fast path 2: UPDATE t SET int_col = int_col + c WHERE int_col < ?
+                    if let Some((fcol, fop, rhs_src)) = match_col_int_cmp(table, sel) {
+                        if table.store.int_slice(fcol).is_some() {
+                            if let Some(uop) = match_bulk_int_update(table, target_col, val_expr) {
+                                return Ok(Plan::UpdateBulkIntWhere {
+                                    table_idx,
+                                    table_name: table.schema.name.clone(),
+                                    target_col,
+                                    update_op: uop,
+                                    filter_col: fcol,
+                                    filter_op: fop,
+                                    rhs_src,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Plan::UpdateGeneral {
+            table_idx,
+            table_name: table.schema.name.clone(),
+            assignments: bound_assigns,
+            selection: upd.selection,
+        })
+    }
+
+    fn bind_delete(&self, del: DeleteStmt) -> Result<Plan, String> {
+        let table_idx = self.find_table_idx(&del.table)?;
+        let table = self.table_ref(table_idx)?;
+
+        if let Some(ref sel) = del.selection {
+            if let Some(pk_col) = table.schema.pk_col {
+                if let Some((fcol, BinOp::Eq, pk_src)) = match_col_int_cmp(table, sel) {
+                    if fcol == pk_col {
+                        return Ok(Plan::DeletePointPk {
+                            table_idx,
+                            table_name: table.schema.name.clone(),
+                            pk_src,
+                        });
+                    }
+                }
+            }
+            if let Some((fcol, fop, rhs_src)) = match_col_int_cmp(table, sel) {
+                if table.store.int_slice(fcol).is_some() {
+                    return Ok(Plan::DeleteBulkIntWhere {
+                        table_idx,
+                        table_name: table.schema.name.clone(),
+                        filter_col: fcol,
+                        filter_op: fop,
+                        rhs_src,
+                    });
+                }
+            }
+        }
+
+        Ok(Plan::DeleteGeneral {
+            table_idx,
+            table_name: table.schema.name.clone(),
+            selection: del.selection,
+        })
+    }
+
+    /// Streaming zero-allocation query drain: returns (rows_seen, sum_of_col0_i64).
+    /// Mirrors sqlite3_step + sqlite3_column_int64(s, 0) in bench/sqlite_bench.c.
+    pub fn exec_prepared_drain(
+        &mut self,
+        stmt: &PreparedStmt,
+        params: &[ParamVal],
+    ) -> Result<(usize, i64), String> {
+        match &stmt.plan {
+            Plan::SelectPointPk {
+                table_idx,
+                pk_src,
+                proj_cols,
+                ..
+            } => {
+                let pk = pk_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                if let Some(slot) = table.store.pk_index.get(pk) {
+                    let s = slot as usize;
+                    if table.store.alive[s] != 0 {
+                        let c0 = read_col_i64(table, proj_cols[0], s);
+                        return Ok((1, c0));
+                    }
+                }
+                Ok((0, 0))
+            }
+            Plan::SelectRangePk {
+                table_idx,
+                lo_src,
+                hi_src,
+                proj_cols,
+                ..
+            } => {
+                let lo = lo_src.eval(params)?;
+                let hi = hi_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                let c0_idx = proj_cols[0];
+                let mut count: usize = 0;
+                let mut acc: i64 = 0;
+                if let Some(c0_slice) = table.store.int_slice(c0_idx) {
+                    let alive = &table.store.alive;
+                    table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                        let s = slot as usize;
+                        if alive[s] != 0 {
+                            count += 1;
+                            acc = acc.wrapping_add(c0_slice[s]);
+                        }
+                    });
+                } else {
+                    let alive = &table.store.alive;
+                    table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                        let s = slot as usize;
+                        if alive[s] != 0 {
+                            count += 1;
+                        }
+                    });
+                }
+                Ok((count, acc))
+            }
+            Plan::SelectIntFilter {
+                table_idx,
+                filter_col,
+                op,
+                rhs_src,
+                proj_cols,
+                ..
+            } => {
+                let rhs = rhs_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                let fslice = table.store.int_slice(*filter_col).unwrap();
+                let alive = &table.store.alive;
+                let c0_slice = table.store.int_slice(proj_cols[0]);
+                let n = alive.len();
+                let mut count: usize = 0;
+                let mut acc: i64 = 0;
+                let mut i: usize = 0;
+                if let Some(c0) = c0_slice {
+                    while i < n {
+                        if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                            count += 1;
+                            acc = acc.wrapping_add(c0[i]);
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < n {
+                        if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                            count += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                Ok((count, acc))
+            }
+            Plan::SelectTopKInt {
+                table_idx,
+                order_col,
+                desc,
+                limit,
+                proj_cols,
+                ..
+            } => {
+                let table = self.table_ref(*table_idx)?;
+                let winners = top_k_int_slots(table, *order_col, *desc, *limit);
+                let c0_idx = proj_cols[0];
+                let mut acc: i64 = 0;
+                let mut i = 0;
+                while i < winners.len() {
+                    acc = acc.wrapping_add(read_col_i64(table, c0_idx, winners[i]));
+                    i += 1;
+                }
+                Ok((winners.len(), acc))
+            }
+            Plan::SelectAggregate {
+                table_idx,
+                aggs,
+                selection,
+            } => {
+                let row = self.run_aggregate(*table_idx, aggs, selection, params)?;
+                let c0 = row.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
+                Ok((1, c0))
+            }
+            Plan::SelectFullScan {
+                table_idx,
+                proj_cols,
+                selection,
+                order_by,
+                limit,
+                ..
+            } => {
+                // Ultra-fast full scan when no WHERE, ORDER BY, LIMIT
+                if selection.is_none() && order_by.is_none() && limit.is_none() {
+                    let table = self.table_ref(*table_idx)?;
+                    let alive = &table.store.alive;
+                    let n = alive.len();
+                    let mut count: usize = 0;
+                    let mut acc: i64 = 0;
+                    if let Some(c0) = table.store.int_slice(proj_cols[0]) {
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 {
+                                count += 1;
+                                acc = acc.wrapping_add(c0[i]);
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        count = table.store.live_count;
+                    }
+                    return Ok((count, acc));
+                }
+                match self.exec_prepared_params(stmt, params)? {
+                    QueryResult::Rows { rows, .. } => {
+                        let mut acc: i64 = 0;
+                        let mut i = 0;
+                        while i < rows.len() {
+                            acc = acc.wrapping_add(rows[i][0].as_i64().unwrap_or(0));
+                            i += 1;
+                        }
+                        Ok((rows.len(), acc))
+                    }
+                    _ => Ok((0, 0)),
+                }
+            }
+            _ => {
+                let _ = self.exec_prepared_params(stmt, params)?;
+                Ok((0, 0))
+            }
+        }
+    }
+
+    /// Executes a prepared statement with borrowed parameters and returns full QueryResult.
+    pub fn exec_prepared_params(
+        &mut self,
+        stmt: &PreparedStmt,
+        params: &[ParamVal],
+    ) -> Result<QueryResult, String> {
+        match &stmt.plan {
+            Plan::CreateTable(c) => self.exec_create_table(c),
+            Plan::DropTable(d) => self.exec_drop_table(d),
+            Plan::Begin => {
+                self.in_txn = true;
+                self.undo_log.clear();
+                Ok(QueryResult::Ok)
+            }
+            Plan::Commit => {
+                self.in_txn = false;
+                self.undo_log.clear();
+                self.wal
+                    .commit()
+                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+                Ok(QueryResult::Ok)
+            }
+            Plan::Rollback => self.exec_rollback(),
+            Plan::Pragma { name, value } => {
+                if name.eq_ignore_ascii_case("wal_checkpoint") {
+                    let _ = value;
+                    self.wal
+                        .checkpoint_truncate()
+                        .map_err(|e| format!("wal checkpoint error: {:?}", e))?;
+                }
+                Ok(QueryResult::Ok)
+            }
+            Plan::Insert {
+                table_idx,
+                table_name,
+                col_map,
+                values,
+            } => self.exec_insert(*table_idx, table_name, col_map, values, params),
+            Plan::SelectPointPk {
+                table_idx,
+                pk_src,
+                proj_cols,
+                col_names,
+            } => {
+                let pk = pk_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                let mut rows = Vec::with_capacity(1);
+                if let Some(slot) = table.store.pk_index.get(pk) {
+                    let s = slot as usize;
+                    if table.store.alive[s] != 0 {
+                        rows.push(table.read_row(s, proj_cols));
+                    }
+                }
+                Ok(QueryResult::Rows {
+                    columns: col_names.clone(),
+                    rows,
+                })
+            }
+            Plan::SelectRangePk {
+                table_idx,
+                lo_src,
+                hi_src,
+                proj_cols,
+                col_names,
+            } => {
+                let lo = lo_src.eval(params)?;
+                let hi = hi_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                let mut rows = Vec::new();
+                table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                    let s = slot as usize;
+                    if table.store.alive[s] != 0 {
+                        rows.push(table.read_row(s, proj_cols));
+                    }
+                });
+                Ok(QueryResult::Rows {
+                    columns: col_names.clone(),
+                    rows,
+                })
+            }
+            Plan::SelectIntFilter {
+                table_idx,
+                filter_col,
+                op,
+                rhs_src,
+                proj_cols,
+                col_names,
+            } => {
+                let rhs = rhs_src.eval(params)?;
+                let table = self.table_ref(*table_idx)?;
+                let fslice = table.store.int_slice(*filter_col).unwrap();
+                let alive = &table.store.alive;
+                let n = alive.len();
+                let mut rows = Vec::new();
+                let mut i = 0;
+                while i < n {
+                    if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                        rows.push(table.read_row(i, proj_cols));
+                    }
+                    i += 1;
+                }
+                Ok(QueryResult::Rows {
+                    columns: col_names.clone(),
+                    rows,
+                })
+            }
+            Plan::SelectTopKInt {
+                table_idx,
+                order_col,
+                desc,
+                limit,
+                proj_cols,
+                col_names,
+            } => {
+                let table = self.table_ref(*table_idx)?;
+                let winners = top_k_int_slots(table, *order_col, *desc, *limit);
+                let mut rows = Vec::with_capacity(winners.len());
+                let mut i = 0;
+                while i < winners.len() {
+                    rows.push(table.read_row(winners[i], proj_cols));
+                    i += 1;
+                }
+                Ok(QueryResult::Rows {
+                    columns: col_names.clone(),
+                    rows,
+                })
+            }
+            Plan::SelectAggregate {
+                table_idx,
+                aggs,
+                selection,
+            } => {
+                let row = self.run_aggregate(*table_idx, aggs, selection, params)?;
+                let mut columns = Vec::with_capacity(aggs.len());
+                let mut i = 0;
+                while i < aggs.len() {
+                    columns.push(aggs[i].name.clone());
+                    i += 1;
+                }
+                Ok(QueryResult::Rows {
+                    columns,
+                    rows: vec![row],
+                })
+            }
+            Plan::SelectFullScan {
+                table_idx,
+                proj_cols,
+                col_names,
+                selection,
+                order_by,
+                limit,
+            } => {
+                let table = self.table_ref(*table_idx)?;
+                let alive = &table.store.alive;
+                let n = alive.len();
+                let mut matching_slots: Vec<usize> = Vec::new();
+                let mut i = 0;
+                while i < n {
+                    if alive[i] != 0 {
+                        let pass = match selection {
+                            Some(expr) => eval_bool_expr(table, i, expr, params)?,
+                            None => true,
+                        };
+                        if pass {
+                            matching_slots.push(i);
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some((ocol, desc)) = *order_by {
+                    matching_slots.sort_by(|&a, &b| {
+                        let ord = cmp_col_slots(table, ocol, a, b);
+                        if desc { ord.reverse() } else { ord }
+                    });
+                }
+                if let Some(lim) = *limit {
+                    if matching_slots.len() > lim {
+                        matching_slots.truncate(lim);
+                    }
+                }
+                let mut rows = Vec::with_capacity(matching_slots.len());
+                let mut j = 0;
+                while j < matching_slots.len() {
+                    rows.push(table.read_row(matching_slots[j], proj_cols));
+                    j += 1;
+                }
+                Ok(QueryResult::Rows {
+                    columns: col_names.clone(),
+                    rows,
+                })
+            }
+            Plan::UpdatePointPkInt {
+                table_idx,
+                table_name,
+                pk_src,
+                target_col,
+                val_src,
+            } => {
+                let pk = pk_src.eval(params)?;
+                let new_val = val_src.eval(params)?;
+                let in_txn = self.in_txn;
+                let mut old_val_for_undo: Option<(usize, i64)> = None;
+                let changed = {
+                    let table = self.table_mut(*table_idx)?;
+                    if let Some(slot) = table.store.pk_index.get(pk) {
+                        let s = slot as usize;
+                        if table.store.alive[s] != 0 {
+                            if let Some(slice) = table.store.int_slice_mut(*target_col) {
+                                let old = slice[s];
+                                slice[s] = new_val;
+                                if in_txn {
+                                    old_val_for_undo = Some((s, old));
+                                }
+                            }
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                };
+                if let Some((s, old_val)) = old_val_for_undo {
+                    self.undo_log.push(UndoEntry::UpdateInt {
+                        table_name: table_name.clone(),
+                        slot: s,
+                        col: *target_col,
+                        old_val,
+                    });
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(20, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, pk);
+                    write_i64_le(&mut self.wal_scratch, 12, new_val);
+                    self.wal
+                        .append(WalRecordKind::Update, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+            Plan::UpdateBulkIntWhere {
+                table_idx,
+                table_name,
+                target_col,
+                update_op,
+                filter_col,
+                filter_op,
+                rhs_src,
+            } => {
+                let rhs = rhs_src.eval(params)?;
+                let op_val = match update_op {
+                    BulkIntUpdateOp::Set(s) => s.eval(params)?,
+                    BulkIntUpdateOp::AddSelf(s) => s.eval(params)?,
+                    BulkIntUpdateOp::SubSelf(s) => s.eval(params)?,
+                };
+                let in_txn = self.in_txn;
+                let mut undos: Vec<(usize, i64)> = Vec::new();
+                let changed = {
+                    let table = self.table_mut(*table_idx)?;
+                    let n = table.store.alive.len();
+                    let mut cnt: usize = 0;
+                    if *target_col == *filter_col {
+                        let alive = &table.store.alive;
+                        if let ColumnStore::Integer(ref mut slice) = table.store.columns[*target_col] {
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 && eval_int_cmp(slice[i], *filter_op, rhs) {
+                                    let old = slice[i];
+                                    let nv = match update_op {
+                                        BulkIntUpdateOp::Set(_) => op_val,
+                                        BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
+                                        BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
+                                    };
+                                    slice[i] = nv;
+                                    if in_txn {
+                                        undos.push((i, old));
+                                    }
+                                    cnt += 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        let mut matching: Vec<usize> = Vec::new();
+                        {
+                            let alive = &table.store.alive;
+                            let fslice = table.store.int_slice(*filter_col).unwrap();
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 && eval_int_cmp(fslice[i], *filter_op, rhs) {
+                                    matching.push(i);
+                                }
+                                i += 1;
+                            }
+                        }
+                        if let ColumnStore::Integer(ref mut slice) = table.store.columns[*target_col] {
+                            let mut j = 0;
+                            while j < matching.len() {
+                                let idx = matching[j];
+                                let old = slice[idx];
+                                let nv = match update_op {
+                                    BulkIntUpdateOp::Set(_) => op_val,
+                                    BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
+                                    BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
+                                };
+                                slice[idx] = nv;
+                                if in_txn {
+                                    undos.push((idx, old));
+                                }
+                                cnt += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    cnt
+                };
+                if in_txn {
+                    let mut u = 0;
+                    while u < undos.len() {
+                        self.undo_log.push(UndoEntry::UpdateInt {
+                            table_name: table_name.clone(),
+                            slot: undos[u].0,
+                            col: *target_col,
+                            old_val: undos[u].1,
+                        });
+                        u += 1;
+                    }
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(12, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
+                    self.wal
+                        .append(WalRecordKind::Update, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+            Plan::UpdateGeneral {
+                table_idx,
+                table_name,
+                assignments,
+                selection,
+            } => {
+                let in_txn = self.in_txn;
+                let mut undos: Vec<(usize, Row)> = Vec::new();
+                let mut updates: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
+                {
+                    let table = self.table_ref(*table_idx)?;
+                    let n = table.store.alive.len();
+                    let mut i = 0;
+                    while i < n {
+                        if table.store.alive[i] != 0 {
+                            let pass = match selection {
+                                Some(expr) => eval_bool_expr(table, i, expr, params)?,
+                                None => true,
+                            };
+                            if pass {
+                                if in_txn {
+                                    undos.push((i, table.read_full_row(i)));
+                                }
+                                let mut vals = Vec::with_capacity(assignments.len());
+                                let mut a = 0;
+                                while a < assignments.len() {
+                                    let v = eval_value_expr(table, i, &assignments[a].1, params)?;
+                                    vals.push((assignments[a].0, v));
+                                    a += 1;
+                                }
+                                updates.push((i, vals));
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                let changed = updates.len();
+                {
+                    let table = self.table_mut(*table_idx)?;
+                    let mut u = 0;
+                    while u < updates.len() {
+                        let slot = updates[u].0;
+                        let mut a = 0;
+                        while a < updates[u].1.len() {
+                            table.write_value(updates[u].1[a].0, slot, &updates[u].1[a].1);
+                            a += 1;
+                        }
+                        u += 1;
+                    }
+                }
+                if in_txn {
+                    let mut k = 0;
+                    while k < undos.len() {
+                        self.undo_log.push(UndoEntry::UpdateRow {
+                            table_name: table_name.clone(),
+                            slot: undos[k].0,
+                            old_row: undos[k].1.clone(),
+                        });
+                        k += 1;
+                    }
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(12, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
+                    self.wal
+                        .append(WalRecordKind::Update, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+            Plan::DeletePointPk {
+                table_idx,
+                table_name,
+                pk_src,
+            } => {
+                let pk = pk_src.eval(params)?;
+                let in_txn = self.in_txn;
+                let mut undo_row: Option<Row> = None;
+                let changed = {
+                    let table = self.table_mut(*table_idx)?;
+                    if in_txn {
+                        if let Some(slot) = table.store.pk_index.get(pk) {
+                            let s = slot as usize;
+                            if table.store.alive[s] != 0 {
+                                undo_row = Some(table.read_full_row(s));
+                            }
+                        }
+                    }
+                    if table.store.delete_by_pk(pk).is_some() { 1 } else { 0 }
+                };
+                if let Some(old_row) = undo_row {
+                    self.undo_log.push(UndoEntry::Delete {
+                        table_name: table_name.clone(),
+                        pk,
+                        old_row,
+                    });
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(12, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, pk);
+                    self.wal
+                        .append(WalRecordKind::Delete, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+            Plan::DeleteBulkIntWhere {
+                table_idx,
+                table_name,
+                filter_col,
+                filter_op,
+                rhs_src,
+            } => {
+                let rhs = rhs_src.eval(params)?;
+                let in_txn = self.in_txn;
+                let mut undos: Vec<(i64, Row)> = Vec::new();
+                let changed = {
+                    let table = self.table_mut(*table_idx)?;
+                    let total_live = table.store.live_count;
+                    let n = table.store.alive.len();
+                    let mut dead_slots: Vec<u32> = Vec::new();
+                    {
+                        let alive = &table.store.alive;
+                        let fslice = table.store.int_slice(*filter_col).unwrap();
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && eval_int_cmp(fslice[i], *filter_op, rhs) {
+                                dead_slots.push(i as u32);
+                            }
+                            i += 1;
+                        }
+                    }
+                    let cnt = dead_slots.len();
+                    if in_txn {
+                        let mut j = 0;
+                        while j < cnt {
+                            let s = dead_slots[j] as usize;
+                            undos.push((table.store.slot_pk[s], table.read_full_row(s)));
+                            j += 1;
+                        }
+                    }
+                    // If deleting > 25% of live rows, mark dead in O(N) and rebuild B+tree cleanly
+                    if cnt * 4 > total_live && cnt > 64 {
+                        let mut j = 0;
+                        while j < cnt {
+                            let s = dead_slots[j];
+                            table.store.alive[s as usize] = 0;
+                            table.store.free_slots.push(s);
+                            j += 1;
+                        }
+                        table.store.live_count -= cnt;
+                        table.store.rebuild_index();
+                    } else {
+                        let mut j = 0;
+                        while j < cnt {
+                            table.store.delete_slot(dead_slots[j]);
+                            j += 1;
+                        }
+                    }
+                    cnt
+                };
+                if in_txn {
+                    let mut u = 0;
+                    while u < undos.len() {
+                        self.undo_log.push(UndoEntry::Delete {
+                            table_name: table_name.clone(),
+                            pk: undos[u].0,
+                            old_row: undos[u].1.clone(),
+                        });
+                        u += 1;
+                    }
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(12, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
+                    self.wal
+                        .append(WalRecordKind::Delete, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+            Plan::DeleteGeneral {
+                table_idx,
+                table_name,
+                selection,
+            } => {
+                let in_txn = self.in_txn;
+                let mut dead: Vec<(u32, i64, Option<Row>)> = Vec::new();
+                {
+                    let table = self.table_ref(*table_idx)?;
+                    let n = table.store.alive.len();
+                    let mut i = 0;
+                    while i < n {
+                        if table.store.alive[i] != 0 {
+                            let pass = match selection {
+                                Some(expr) => eval_bool_expr(table, i, expr, params)?,
+                                None => true,
+                            };
+                            if pass {
+                                let row = if in_txn { Some(table.read_full_row(i)) } else { None };
+                                dead.push((i as u32, table.store.slot_pk[i], row));
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                let changed = dead.len();
+                {
+                    let table = self.table_mut(*table_idx)?;
+                    let mut j = 0;
+                    while j < dead.len() {
+                        table.store.delete_slot(dead[j].0);
+                        j += 1;
+                    }
+                }
+                if in_txn {
+                    let mut j = 0;
+                    while j < dead.len() {
+                        if let Some(ref r) = dead[j].2 {
+                            self.undo_log.push(UndoEntry::Delete {
+                                table_name: table_name.clone(),
+                                pk: dead[j].1,
+                                old_row: r.clone(),
+                            });
+                        }
+                        j += 1;
+                    }
+                }
+                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
+                    self.wal_scratch.clear();
+                    self.wal_scratch.resize(12, 0);
+                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
+                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
+                    self.wal
+                        .append(WalRecordKind::Delete, &self.wal_scratch)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                    if !self.in_txn {
+                        self.wal
+                            .commit()
+                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                    }
+                }
+                self.last_changes = changed;
+                Ok(QueryResult::Affected(changed))
+            }
+        }
+    }
+
+    fn exec_create_table(&mut self, c: &CreateTableStmt) -> Result<QueryResult, String> {
+        let key = c.name.to_ascii_lowercase();
+        if self.table_names.contains_key(&key) {
+            if c.if_not_exists {
+                return Ok(QueryResult::Ok);
+            }
+            return Err(format!("table {} already exists", c.name));
+        }
+        let schema = TableSchema::new(c.name.clone(), c.columns.clone());
+        let table = Table::new(schema);
+        let idx = self.tables.len();
+        self.tables.push(Some(table));
+        self.table_names.insert(key, idx);
+
+        if self.wal.mode != DurabilityMode::Memory {
+            self.wal
+                .append(WalRecordKind::CreateTable, c.name.as_bytes())
+                .map_err(|e| format!("wal append error: {:?}", e))?;
+            if !self.in_txn {
+                self.wal
+                    .commit()
+                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+            }
+        }
+        Ok(QueryResult::Ok)
+    }
+
+    fn exec_drop_table(&mut self, d: &DropTableStmt) -> Result<QueryResult, String> {
+        let key = d.name.to_ascii_lowercase();
+        if let Some(idx) = self.table_names.remove(&key) {
+            self.tables[idx] = None;
+            if self.wal.mode != DurabilityMode::Memory {
+                self.wal
+                    .append(WalRecordKind::DropTable, d.name.as_bytes())
+                    .map_err(|e| format!("wal append error: {:?}", e))?;
+                if !self.in_txn {
+                    self.wal
+                        .commit()
+                        .map_err(|e| format!("wal commit error: {:?}", e))?;
+                }
+            }
+            Ok(QueryResult::Ok)
+        } else if d.if_exists {
+            Ok(QueryResult::Ok)
+        } else {
+            Err(format!("no such table: {}", d.name))
+        }
+    }
+
+    fn exec_insert(
+        &mut self,
+        table_idx: usize,
+        table_name: &str,
+        col_map: &[usize],
+        values: &[Expr],
+        params: &[ParamVal],
+    ) -> Result<QueryResult, String> {
+        let pk_col = self.table_ref(table_idx)?.schema.pk_col;
+
+        // Determine PK value first
+        let pk: i64 = if let Some(pkc) = pk_col {
+            let mut found_pk: Option<i64> = None;
+            let mut i = 0;
+            while i < col_map.len() {
+                if col_map[i] == pkc {
+                    found_pk = Some(eval_const_or_param_i64(&values[i], params)?);
+                    break;
+                }
+                i += 1;
+            }
+            match found_pk {
+                Some(v) => v,
+                None => self.table_ref(table_idx)?.store.next_auto_pk,
+            }
+        } else {
+            self.table_ref(table_idx)?.store.next_auto_pk
+        };
+
+        let write_wal = self.wal.mode != DurabilityMode::Memory;
+        if write_wal {
+            self.wal_scratch.clear();
+            self.wal_scratch.resize(12, 0);
+            write_u32_le(&mut self.wal_scratch, 0, table_idx as u32);
+            write_i64_le(&mut self.wal_scratch, 4, pk);
+        }
+
+        {
+            let table = self.table_mut(table_idx)?;
+            let slot = table.store.alloc_slot(pk)? as usize;
+
+            let mut i = 0;
+            while i < col_map.len() {
+                let ci = col_map[i];
+                match &values[i] {
+                    Expr::Param(pidx) => {
+                        if *pidx >= params.len() {
+                            return Err(format!("missing parameter ?{}", pidx + 1));
+                        }
+                        match params[*pidx] {
+                            ParamVal::Int(v) => {
+                                table.store.columns[ci].set_int(slot, v);
+                                if write_wal {
+                                    let off = self.wal_scratch.len();
+                                    self.wal_scratch.resize(off + 8, 0);
+                                    write_i64_le(&mut self.wal_scratch, off, v);
+                                }
+                            }
+                            ParamVal::Real(v) => table.store.columns[ci].set_real(slot, v),
+                            ParamVal::Text(s) => {
+                                table.store.columns[ci].set_text(slot, s);
+                                if write_wal {
+                                    let b = s.as_bytes();
+                                    let off = self.wal_scratch.len();
+                                    self.wal_scratch.resize(off + 4 + b.len(), 0);
+                                    write_u32_le(&mut self.wal_scratch, off, b.len() as u32);
+                                    self.wal_scratch[off + 4..off + 4 + b.len()].copy_from_slice(b);
+                                }
+                            }
+                            ParamVal::Null => {}
+                        }
+                    }
+                    Expr::Literal(Literal::Integer(v)) => {
+                        table.store.columns[ci].set_int(slot, *v);
+                        if write_wal {
+                            let off = self.wal_scratch.len();
+                            self.wal_scratch.resize(off + 8, 0);
+                            write_i64_le(&mut self.wal_scratch, off, *v);
+                        }
+                    }
+                    Expr::Literal(Literal::Real(v)) => {
+                        table.store.columns[ci].set_real(slot, *v);
+                    }
+                    Expr::Literal(Literal::Text(s)) => {
+                        table.store.columns[ci].set_text(slot, s.as_str());
+                        if write_wal {
+                            let b = s.as_bytes();
+                            let off = self.wal_scratch.len();
+                            self.wal_scratch.resize(off + 4 + b.len(), 0);
+                            write_u32_le(&mut self.wal_scratch, off, b.len() as u32);
+                            self.wal_scratch[off + 4..off + 4 + b.len()].copy_from_slice(b);
+                        }
+                    }
+                    Expr::Literal(Literal::Null) => {}
+                    other => {
+                        let v = eval_static_expr(other, params)?;
+                        table.write_value(ci, slot, &v);
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        if self.in_txn {
+            self.undo_log.push(UndoEntry::Insert {
+                table_name: table_name.to_string(),
+                pk,
+            });
+        }
+
+        if write_wal {
+            self.wal
+                .append(WalRecordKind::Insert, &self.wal_scratch)
+                .map_err(|e| format!("wal append error: {:?}", e))?;
+            if !self.in_txn {
+                self.wal
+                    .commit()
+                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+            }
+        }
+
+        self.last_changes = 1;
+        Ok(QueryResult::Affected(1))
+    }
+
+    fn exec_rollback(&mut self) -> Result<QueryResult, String> {
+        while let Some(entry) = self.undo_log.pop() {
+            match entry {
+                UndoEntry::Insert { table_name, pk } => {
+                    if let Ok(idx) = self.find_table_idx(&table_name) {
+                        if let Ok(table) = self.table_mut(idx) {
+                            let _ = table.store.delete_by_pk(pk);
+                        }
+                    }
+                }
+                UndoEntry::UpdateInt {
+                    table_name,
+                    slot,
+                    col,
+                    old_val,
+                } => {
+                    if let Ok(idx) = self.find_table_idx(&table_name) {
+                        if let Ok(table) = self.table_mut(idx) {
+                            table.store.columns[col].set_int(slot, old_val);
+                        }
+                    }
+                }
+                UndoEntry::UpdateRow {
+                    table_name,
+                    slot,
+                    old_row,
+                } => {
+                    if let Ok(idx) = self.find_table_idx(&table_name) {
+                        if let Ok(table) = self.table_mut(idx) {
+                            let mut c = 0;
+                            while c < old_row.len() {
+                                table.write_value(c, slot, &old_row[c]);
+                                c += 1;
+                            }
+                        }
+                    }
+                }
+                UndoEntry::Delete {
+                    table_name,
+                    pk,
+                    old_row,
+                } => {
+                    if let Ok(idx) = self.find_table_idx(&table_name) {
+                        if let Ok(table) = self.table_mut(idx) {
+                            if let Ok(slot) = table.store.alloc_slot(pk) {
+                                let s = slot as usize;
+                                let mut c = 0;
+                                while c < old_row.len() {
+                                    table.write_value(c, s, &old_row[c]);
+                                    c += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.in_txn = false;
+        Ok(QueryResult::Ok)
+    }
+
+    fn run_aggregate(
+        &self,
+        table_idx: usize,
+        aggs: &[BoundAgg],
+        selection: &Option<Expr>,
+        params: &[ParamVal],
+    ) -> Result<Row, String> {
+        let table = self.table_ref(table_idx)?;
+        let alive = &table.store.alive;
+        let n = alive.len();
+
+        // Fast path: unfiltered aggregates over contiguous integer columns
+        if selection.is_none() {
+            let mut out = Vec::with_capacity(aggs.len());
+            let mut a = 0;
+            while a < aggs.len() {
+                let agg = &aggs[a];
+                match agg.func {
+                    AggFunc::CountAll | AggFunc::CountCol => {
+                        out.push(Value::Integer(table.store.live_count as i64));
+                    }
+                    AggFunc::Sum => {
+                        let col = agg.col.unwrap();
+                        if let Some(slice) = table.store.int_slice(col) {
+                            let sum = sum_int_column(slice, alive);
+                            out.push(Value::Integer(sum));
+                        } else if let Some(slice) = table.store.real_slice(col) {
+                            let mut sum: f64 = 0.0;
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 { sum += slice[i]; }
+                                i += 1;
+                            }
+                            out.push(Value::Real(sum));
+                        } else {
+                            out.push(Value::Null);
+                        }
+                    }
+                    AggFunc::Avg => {
+                        let col = agg.col.unwrap();
+                        let cnt = table.store.live_count;
+                        if cnt == 0 {
+                            out.push(Value::Null);
+                        } else if let Some(slice) = table.store.int_slice(col) {
+                            let sum = sum_int_column(slice, alive);
+                            out.push(Value::Real((sum as f64) / (cnt as f64)));
+                        } else if let Some(slice) = table.store.real_slice(col) {
+                            let mut sum: f64 = 0.0;
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 { sum += slice[i]; }
+                                i += 1;
+                            }
+                            out.push(Value::Real(sum / (cnt as f64)));
+                        } else {
+                            out.push(Value::Null);
+                        }
+                    }
+                    AggFunc::Min => {
+                        let col = agg.col.unwrap();
+                        if let Some(slice) = table.store.int_slice(col) {
+                            let mut best = i64::MAX;
+                            let mut found = false;
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 {
+                                    if !found || slice[i] < best {
+                                        best = slice[i];
+                                        found = true;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            out.push(if found { Value::Integer(best) } else { Value::Null });
+                        } else {
+                            out.push(Value::Null);
+                        }
+                    }
+                    AggFunc::Max => {
+                        let col = agg.col.unwrap();
+                        if let Some(slice) = table.store.int_slice(col) {
+                            let mut best = i64::MIN;
+                            let mut found = false;
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 {
+                                    if !found || slice[i] > best {
+                                        best = slice[i];
+                                        found = true;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            out.push(if found { Value::Integer(best) } else { Value::Null });
+                        } else {
+                            out.push(Value::Null);
+                        }
+                    }
+                }
+                a += 1;
+            }
+            return Ok(out);
+        }
+
+        // General filtered aggregate
+        let expr = selection.as_ref().unwrap();
+        let mut counts = vec![0i64; aggs.len()];
+        let mut sums = vec![0i64; aggs.len()];
+        let mut mins = vec![i64::MAX; aggs.len()];
+        let mut maxs = vec![i64::MIN; aggs.len()];
+        let mut i = 0;
+        while i < n {
+            if alive[i] != 0 && eval_bool_expr(table, i, expr, params)? {
+                let mut a = 0;
+                while a < aggs.len() {
+                    counts[a] += 1;
+                    if let Some(col) = aggs[a].col {
+                        let v = read_col_i64(table, col, i);
+                        sums[a] = sums[a].wrapping_add(v);
+                        if v < mins[a] { mins[a] = v; }
+                        if v > maxs[a] { maxs[a] = v; }
+                    }
+                    a += 1;
+                }
+            }
+            i += 1;
+        }
+        let mut out = Vec::with_capacity(aggs.len());
+        let mut a = 0;
+        while a < aggs.len() {
+            match aggs[a].func {
+                AggFunc::CountAll | AggFunc::CountCol => out.push(Value::Integer(counts[a])),
+                AggFunc::Sum => out.push(if counts[a] > 0 { Value::Integer(sums[a]) } else { Value::Null }),
+                AggFunc::Avg => out.push(if counts[a] > 0 {
+                    Value::Real((sums[a] as f64) / (counts[a] as f64))
+                } else {
+                    Value::Null
+                }),
+                AggFunc::Min => out.push(if counts[a] > 0 { Value::Integer(mins[a]) } else { Value::Null }),
+                AggFunc::Max => out.push(if counts[a] > 0 { Value::Integer(maxs[a]) } else { Value::Null }),
+            }
+            a += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// 4-way unrolled accumulation over contiguous integer column (fast path for SUM/AVG).
+fn sum_int_column(slice: &[i64], alive: &[u8]) -> i64 {
+    let n = alive.len();
+    let mut s0: i64 = 0;
+    let mut s1: i64 = 0;
+    let mut s2: i64 = 0;
+    let mut s3: i64 = 0;
+    let mut i: usize = 0;
+    let n4 = n & !3;
+    while i < n4 {
+        let m0 = (alive[i] as i64).wrapping_neg();
+        let m1 = (alive[i + 1] as i64).wrapping_neg();
+        let m2 = (alive[i + 2] as i64).wrapping_neg();
+        let m3 = (alive[i + 3] as i64).wrapping_neg();
+        s0 = s0.wrapping_add(slice[i] & m0);
+        s1 = s1.wrapping_add(slice[i + 1] & m1);
+        s2 = s2.wrapping_add(slice[i + 2] & m2);
+        s3 = s3.wrapping_add(slice[i + 3] & m3);
+        i += 4;
+    }
+    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+    while i < n {
+        if alive[i] != 0 {
+            total = total.wrapping_add(slice[i]);
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Single-pass fixed-size top-K selection over a contiguous integer column.
+/// Avoids sorting 100k rows for ORDER BY col [ASC|DESC] LIMIT K.
+fn top_k_int_slots(table: &Table, order_col: usize, desc: bool, k: usize) -> Vec<usize> {
+    let slice = table.store.int_slice(order_col).unwrap();
+    let alive = &table.store.alive;
+    let n = alive.len();
+
+    // Maintain sorted array of up to k (val, slot) pairs where index 0 is worst of the top-K
+    let mut heap: Vec<(i64, usize)> = Vec::with_capacity(k + 1);
+    let mut i: usize = 0;
+
+    if desc {
+        // Looking for K largest values; threshold is current smallest among top-K (heap[0].0)
+        while i < n {
+            if alive[i] != 0 {
+                let v = slice[i];
+                if heap.len() < k {
+                    heap.push((v, i));
+                    if heap.len() == k {
+                        // Bubble smallest to index 0
+                        min_to_front(&mut heap);
+                    }
+                } else if v > heap[0].0 {
+                    heap[0] = (v, i);
+                    min_to_front(&mut heap);
+                }
+            }
+            i += 1;
+        }
+        heap.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        // Looking for K smallest values; threshold is current largest among top-K (heap[0].0)
+        while i < n {
+            if alive[i] != 0 {
+                let v = slice[i];
+                if heap.len() < k {
+                    heap.push((v, i));
+                    if heap.len() == k {
+                        max_to_front(&mut heap);
+                    }
+                } else if v < heap[0].0 {
+                    heap[0] = (v, i);
+                    max_to_front(&mut heap);
+                }
+            }
+            i += 1;
+        }
+        heap.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let mut out = Vec::with_capacity(heap.len());
+    let mut j = 0;
+    while j < heap.len() {
+        out.push(heap[j].1);
+        j += 1;
+    }
+    out
+}
+
+fn min_to_front(arr: &mut [(i64, usize)]) {
+    let mut min_idx = 0;
+    let mut i = 1;
+    while i < arr.len() {
+        if arr[i].0 < arr[min_idx].0 {
+            min_idx = i;
+        }
+        i += 1;
+    }
+    if min_idx != 0 {
+        arr.swap(0, min_idx);
+    }
+}
+
+fn max_to_front(arr: &mut [(i64, usize)]) {
+    let mut max_idx = 0;
+    let mut i = 1;
+    while i < arr.len() {
+        if arr[i].0 > arr[max_idx].0 {
+            max_idx = i;
+        }
+        i += 1;
+    }
+    if max_idx != 0 {
+        arr.swap(0, max_idx);
+    }
+}
+
+fn read_col_i64(table: &Table, col: usize, slot: usize) -> i64 {
+    match &table.store.columns[col] {
+        ColumnStore::Integer(v) => v[slot],
+        ColumnStore::Real(v) => v[slot] as i64,
+        _ => 0,
+    }
+}
+
+fn eval_int_cmp(a: i64, op: BinOp, b: i64) -> bool {
+    match op {
+        BinOp::Eq => a == b,
+        BinOp::Ne => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Le => a <= b,
+        BinOp::Gt => a > b,
+        BinOp::Ge => a >= b,
+        _ => false,
+    }
+}
+
+fn match_int_source(expr: &Expr) -> Option<IntSource> {
+    match expr {
+        Expr::Literal(Literal::Integer(v)) => Some(IntSource::Const(*v)),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Integer(v)) => Some(IntSource::Const(-*v)),
+            _ => None,
+        },
+        Expr::Param(idx) => Some(IntSource::Param(*idx)),
+        _ => None,
+    }
+}
+
+fn match_col_int_cmp(table: &Table, expr: &Expr) -> Option<(usize, BinOp, IntSource)> {
+    if let Expr::Binary { left, op, right } = expr {
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if !is_cmp {
+            return None;
+        }
+        if let Expr::Column(name) = left.as_ref() {
+            let ci = table.schema.col_index(name)?;
+            let src = match_int_source(right.as_ref())?;
+            return Some((ci, *op, src));
+        }
+    }
+    None
+}
+
+fn match_col_int_between(table: &Table, expr: &Expr) -> Option<(usize, IntSource, IntSource)> {
+    if let Expr::Between { expr, low, high } = expr {
+        if let Expr::Column(name) = expr.as_ref() {
+            let ci = table.schema.col_index(name)?;
+            let lo = match_int_source(low.as_ref())?;
+            let hi = match_int_source(high.as_ref())?;
+            return Some((ci, lo, hi));
+        }
+    }
+    None
+}
+
+fn match_bulk_int_update(
+    table: &Table,
+    target_col: usize,
+    val_expr: &Expr,
+) -> Option<BulkIntUpdateOp> {
+    if let Some(src) = match_int_source(val_expr) {
+        return Some(BulkIntUpdateOp::Set(src));
+    }
+    if let Expr::Binary { left, op, right } = val_expr {
+        if let Expr::Column(name) = left.as_ref() {
+            if table.schema.col_index(name) == Some(target_col) {
+                if let Some(src) = match_int_source(right.as_ref()) {
+                    match op {
+                        BinOp::Add => return Some(BulkIntUpdateOp::AddSelf(src)),
+                        BinOp::Sub => return Some(BulkIntUpdateOp::SubSelf(src)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn eval_const_or_param_i64(expr: &Expr, params: &[ParamVal]) -> Result<i64, String> {
+    match expr {
+        Expr::Literal(Literal::Integer(v)) => Ok(*v),
+        Expr::UnaryNeg(inner) => Ok(-eval_const_or_param_i64(inner, params)?),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            params[*idx]
+                .as_i64()
+                .ok_or_else(|| format!("parameter ?{} is not an integer", idx + 1))
+        }
+        _ => Err("expected integer expression".to_string()),
+    }
+}
+
+fn eval_static_expr(expr: &Expr, params: &[ParamVal]) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::UnaryNeg(inner) => match eval_static_expr(inner, params)? {
+            Value::Integer(v) => Ok(Value::Integer(-v)),
+            Value::Real(v) => Ok(Value::Real(-v)),
+            _ => Err("cannot negate non-numeric value".to_string()),
+        },
+        _ => Err("unsupported expression in VALUES".to_string()),
+    }
+}
+
+fn eval_value_expr(
+    table: &Table,
+    slot: usize,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::Column(name) => {
+            let ci = table
+                .schema
+                .col_index(name)
+                .ok_or_else(|| format!("no such column: {}", name))?;
+            Ok(table.read_value(ci, slot))
+        }
+        Expr::UnaryNeg(inner) => match eval_value_expr(table, slot, inner, params)? {
+            Value::Integer(v) => Ok(Value::Integer(-v)),
+            Value::Real(v) => Ok(Value::Real(-v)),
+            _ => Err("cannot negate non-numeric value".to_string()),
+        },
+        Expr::Binary { left, op, right } => {
+            let lv = eval_value_expr(table, slot, left, params)?;
+            let rv = eval_value_expr(table, slot, right, params)?;
+            match (lv, rv) {
+                (Value::Integer(a), Value::Integer(b)) => match op {
+                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
+                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
+                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
+                    BinOp::Div => {
+                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
+                    }
+                    _ => Err("invalid arithmetic operator".to_string()),
+                },
+                (a, b) => {
+                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    match op {
+                        BinOp::Add => Ok(Value::Real(fa + fb)),
+                        BinOp::Sub => Ok(Value::Real(fa - fb)),
+                        BinOp::Mul => Ok(Value::Real(fa * fb)),
+                        BinOp::Div => Ok(Value::Real(fa / fb)),
+                        _ => Err("invalid arithmetic operator".to_string()),
+                    }
+                }
+            }
+        }
+        _ => Err("invalid value expression".to_string()),
+    }
+}
+
+fn eval_bool_expr(
+    table: &Table,
+    slot: usize,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<bool, String> {
+    match expr {
+        Expr::Not(inner) => Ok(!eval_bool_expr(table, slot, inner, params)?),
+        Expr::Between { expr, low, high } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let lo = eval_value_expr(table, slot, low, params)?;
+            let hi = eval_value_expr(table, slot, high, params)?;
+            Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
+        }
+        Expr::Binary { left, op, right } => match op {
+            BinOp::And => Ok(eval_bool_expr(table, slot, left, params)?
+                && eval_bool_expr(table, slot, right, params)?),
+            BinOp::Or => Ok(eval_bool_expr(table, slot, left, params)?
+                || eval_bool_expr(table, slot, right, params)?),
+            _ => {
+                let lv = eval_value_expr(table, slot, left, params)?;
+                let rv = eval_value_expr(table, slot, right, params)?;
+                let ord = cmp_values(&lv, &rv);
+                Ok(match op {
+                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ord == std::cmp::Ordering::Less,
+                    BinOp::Le => ord != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    BinOp::Ge => ord != std::cmp::Ordering::Less,
+                    _ => false,
+                })
+            }
+        },
+        _ => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            Ok(v.as_i64().unwrap_or(0) != 0)
+        }
+    }
+}
+
+fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+        (Value::Real(x), Value::Real(y)) => {
+            if x < y { std::cmp::Ordering::Less }
+            else if x > y { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Integer(x), Value::Real(y)) => {
+            let fx = *x as f64;
+            if fx < *y { std::cmp::Ordering::Less }
+            else if fx > *y { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Real(x), Value::Integer(y)) => {
+            let fy = *y as f64;
+            if *x < fy { std::cmp::Ordering::Less }
+            else if *x > fy { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp::Ordering {
+    match &table.store.columns[col] {
+        ColumnStore::Integer(v) => v[a].cmp(&v[b]),
+        ColumnStore::Real(v) => {
+            if v[a] < v[b] { std::cmp::Ordering::Less }
+            else if v[a] > v[b] { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        ColumnStore::Text { .. } => {
+            table.store.columns[col].get_text(a).cmp(table.store.columns[col].get_text(b))
+        }
+        ColumnStore::Blob { .. } => {
+            table.store.columns[col].get_blob(a).cmp(table.store.columns[col].get_blob(b))
+        }
+    }
+}

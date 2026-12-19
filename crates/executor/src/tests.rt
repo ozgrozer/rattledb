@@ -1,0 +1,335 @@
+// Comprehensive SQL correctness test suite for RattleDB.
+
+use crate::catalog::{ParamVal, QueryResult, Value};
+use crate::engine::Database;
+use storage::DurabilityMode;
+
+fn check(cond: bool, msg: &str) -> Result<(), String> {
+    if cond {
+        Ok(())
+    } else {
+        Err(format!("assertion failed: {}", msg))
+    }
+}
+
+pub fn run_all_tests() -> Result<usize, String> {
+    let mut passed: usize = 0;
+
+    test_ddl_and_insert()?;
+    passed += 1;
+
+    test_select_point_and_range()?;
+    passed += 1;
+
+    test_select_filter_and_order_limit()?;
+    passed += 1;
+
+    test_aggregates()?;
+    passed += 1;
+
+    test_update_single_and_bulk()?;
+    passed += 1;
+
+    test_delete_single_and_bulk()?;
+    passed += 1;
+
+    test_transactions_commit_and_rollback()?;
+    passed += 1;
+
+    test_wal_persistence()?;
+    passed += 1;
+
+    Ok(passed)
+}
+
+fn test_ddl_and_insert() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL)")?;
+    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY)")?;
+
+    db.exec("INSERT INTO users (id, name, email, score) VALUES (1, 'alice', 'a@x.com', 95)")?;
+    db.exec("INSERT INTO users (id, name, email, score) VALUES (2, 'bob', 'b@x.com', 50)")?;
+    db.exec("INSERT INTO users VALUES (3, 'carol', 'c@x.com', 80)")?;
+
+    // Duplicate PK must fail
+    let dup = db.exec("INSERT INTO users (id, name, email, score) VALUES (1, 'dup', 'd@x.com', 10)");
+    check(dup.is_err(), "duplicate primary key should error")?;
+
+    let res = db.exec("SELECT COUNT(*) FROM users")?;
+    match res {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Integer(3), "expected 3 rows")?;
+        }
+        _ => return Err("expected rows for COUNT(*)".to_string()),
+    }
+
+    db.exec("DROP TABLE users")?;
+    db.exec("DROP TABLE IF EXISTS users")?;
+    Ok(())
+}
+
+fn test_select_point_and_range() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL)")?;
+    let ins = db.prepare("INSERT INTO users (id, name, email, score) VALUES (?, ?, ?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= 500 {
+        let name = format!("u_{}", i);
+        let email = format!("u_{}@ex.com", i);
+        db.exec_prepared_params(
+            &ins,
+            &[
+                ParamVal::Int(i),
+                ParamVal::Text(&name),
+                ParamVal::Text(&email),
+                ParamVal::Int((i * 37) % 1000),
+            ],
+        )?;
+        i += 1;
+    }
+
+    // Point lookup
+    let sel_pk = db.prepare("SELECT id, name, score FROM users WHERE id = ?")?;
+    let res = db.exec_prepared_params(&sel_pk, &[ParamVal::Int(250)])?;
+    match res {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1, "point lookup should return 1 row")?;
+            check(rows[0][0] == Value::Integer(250), "id should be 250")?;
+            check(rows[0][1] == Value::Text("u_250".to_string()), "name should be u_250")?;
+            check(rows[0][2] == Value::Integer((250 * 37) % 1000), "score mismatch")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // Missing key
+    let miss = db.exec_prepared_params(&sel_pk, &[ParamVal::Int(9999)])?;
+    match miss {
+        QueryResult::Rows { rows, .. } => check(rows.is_empty(), "missing key should return 0 rows")?,
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // Range scan BETWEEN
+    let sel_rng = db.prepare("SELECT id, score FROM users WHERE id BETWEEN ? AND ?")?;
+    let r = db.exec_prepared_params(&sel_rng, &[ParamVal::Int(100), ParamVal::Int(199)])?;
+    match r {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 100, "BETWEEN 100 AND 199 should return 100 rows")?;
+            check(rows[0][0] == Value::Integer(100), "first range id should be 100")?;
+            check(rows[99][0] == Value::Integer(199), "last range id should be 199")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_select_filter_and_order_limit() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)")?;
+    let ins = db.prepare("INSERT INTO items (id, name, score) VALUES (?, ?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= 200 {
+        let name = format!("item_{}", i);
+        let score = (i * 73) % 200;
+        db.exec_prepared_params(&ins, &[ParamVal::Int(i), ParamVal::Text(&name), ParamVal::Int(score)])?;
+        i += 1;
+    }
+
+    // Filter scan
+    let flt = db.prepare("SELECT id, score FROM items WHERE score > ?")?;
+    let r = db.exec_prepared_params(&flt, &[ParamVal::Int(189)])?;
+    match r {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 10, "expected 10 rows with score > 189")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // ORDER BY score DESC LIMIT 5
+    let top5 = db.exec("SELECT id, name, score FROM items ORDER BY score DESC LIMIT 5")?;
+    match top5 {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 5, "LIMIT 5 should return 5 rows")?;
+            check(rows[0][2] == Value::Integer(199), "highest score should be 199")?;
+            check(rows[1][2] == Value::Integer(198), "2nd highest score should be 198")?;
+            check(rows[4][2] == Value::Integer(195), "5th highest score should be 195")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // ORDER BY score ASC LIMIT 3
+    let bot3 = db.exec("SELECT id, score FROM items ORDER BY score ASC LIMIT 3")?;
+    match bot3 {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 3, "LIMIT 3 should return 3 rows")?;
+            check(rows[0][1] == Value::Integer(0), "lowest score should be 0")?;
+            check(rows[1][1] == Value::Integer(1), "2nd lowest score should be 1")?;
+            check(rows[2][1] == Value::Integer(2), "3rd lowest score should be 2")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_aggregates() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE nums (id INTEGER PRIMARY KEY, val INTEGER)")?;
+    let ins = db.prepare("INSERT INTO nums VALUES (?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= 100 {
+        db.exec_prepared_params(&ins, &[ParamVal::Int(i), ParamVal::Int(i)])?;
+        i += 1;
+    }
+
+    let r = db.exec("SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val) FROM nums")?;
+    match r {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1, "aggregate returns 1 row")?;
+            check(rows[0][0] == Value::Integer(100), "COUNT(*) == 100")?;
+            check(rows[0][1] == Value::Integer(5050), "SUM == 5050")?;
+            if let Value::Real(avg) = rows[0][2] {
+                check((avg - 50.5).abs() < 1e-6, "AVG == 50.5")?;
+            } else {
+                return Err("AVG should be Real".to_string());
+            }
+            check(rows[0][3] == Value::Integer(1), "MIN == 1")?;
+            check(rows[0][4] == Value::Integer(100), "MAX == 100")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    Ok(())
+}
+
+fn test_update_single_and_bulk() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, score INTEGER)")?;
+    let ins = db.prepare("INSERT INTO users VALUES (?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= 100 {
+        db.exec_prepared_params(&ins, &[ParamVal::Int(i), ParamVal::Int(i)])?;
+        i += 1;
+    }
+
+    // Single PK update
+    let upd_pk = db.prepare("UPDATE users SET score = ? WHERE id = ?")?;
+    db.exec_prepared_params(&upd_pk, &[ParamVal::Int(999), ParamVal::Int(42)])?;
+    let r = db.exec("SELECT score FROM users WHERE id = 42")?;
+    match r {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(999), "updated score should be 999")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // Bulk WHERE update: score = score + 10 WHERE score <= 50 (49 rows since id=42 is 999)
+    let upd_bulk = db.exec("UPDATE users SET score = score + 10 WHERE score <= 50")?;
+    check(upd_bulk == QueryResult::Affected(49), "bulk update should affect 49 rows")?;
+
+    let r2 = db.exec("SELECT score FROM users WHERE id = 1")?;
+    match r2 {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(11), "id=1 score should now be 11")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    Ok(())
+}
+
+fn test_delete_single_and_bulk() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, score INTEGER)")?;
+    let ins = db.prepare("INSERT INTO users VALUES (?, ?)")?;
+    let mut i: i64 = 1;
+    while i <= 200 {
+        db.exec_prepared_params(&ins, &[ParamVal::Int(i), ParamVal::Int(i)])?;
+        i += 1;
+    }
+
+    // Single delete
+    let del1 = db.exec("DELETE FROM users WHERE id = 10")?;
+    check(del1 == QueryResult::Affected(1), "delete id=10 should affect 1")?;
+
+    // Bulk delete > 50% (triggers index rebuild path)
+    let del_bulk = db.exec("DELETE FROM users WHERE score <= 120")?;
+    check(del_bulk == QueryResult::Affected(119), "bulk delete should affect 119 rows")?;
+
+    let cnt = db.exec("SELECT COUNT(*) FROM users")?;
+    match cnt {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(80), "80 rows should remain")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // Re-insert into recycled slots and verify point lookup
+    db.exec("INSERT INTO users VALUES (10, 777)")?;
+    let r = db.exec("SELECT score FROM users WHERE id = 10")?;
+    match r {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Integer(777), "re-inserted id=10 should be 777")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    Ok(())
+}
+
+fn test_transactions_commit_and_rollback() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER)")?;
+    db.exec("INSERT INTO acct VALUES (1, 100)")?;
+    db.exec("INSERT INTO acct VALUES (2, 200)")?;
+
+    // Rolled back transaction
+    db.exec("BEGIN")?;
+    db.exec("INSERT INTO acct VALUES (3, 300)")?;
+    db.exec("UPDATE acct SET bal = 999 WHERE id = 1")?;
+    db.exec("DELETE FROM acct WHERE id = 2")?;
+    db.exec("ROLLBACK")?;
+
+    let cnt = db.exec("SELECT COUNT(*) FROM acct")?;
+    match cnt {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(2), "rollback should restore 2 rows")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    let b1 = db.exec("SELECT bal FROM acct WHERE id = 1")?;
+    match b1 {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(100), "rollback should restore id=1 bal=100")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // Committed transaction
+    db.exec("BEGIN")?;
+    db.exec("UPDATE acct SET bal = 150 WHERE id = 1")?;
+    db.exec("COMMIT")?;
+    let b1_after = db.exec("SELECT bal FROM acct WHERE id = 1")?;
+    match b1_after {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Integer(150), "commit should keep id=1 bal=150")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    Ok(())
+}
+
+fn test_wal_persistence() -> Result<(), String> {
+    let path = "/tmp/rattledb_test_wal.db";
+    let wal_path = "/tmp/rattledb_test_wal.db-wal";
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(wal_path);
+
+    let mut db = Database::open_file(path, DurabilityMode::WalFull)?;
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER)")?;
+    db.exec("INSERT INTO t VALUES (1, 42)")?;
+    db.exec("UPDATE t SET score = 99 WHERE id = 1")?;
+    let recs = db.wal.read_all_records().map_err(|e| format!("wal read failed: {:?}", e))?;
+    check(recs.len() >= 3, "WAL should contain committed records")?;
+
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(wal_path);
+    Ok(())
+}

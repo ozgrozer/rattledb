@@ -1,0 +1,240 @@
+// Schema catalog, runtime SQL values, query results, and transaction undo log.
+
+use btree::{ColumnKind, TableStore};
+use sql_parser::{ColumnDef, DataType};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl Value {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Integer(v) => Some(*v),
+            Value::Real(v) => Some(*v as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Real(v) => Some(*v),
+            Value::Integer(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn display_string(&self) -> String {
+        match self {
+            Value::Null => "NULL".to_string(),
+            Value::Integer(v) => format!("{}", v),
+            Value::Real(v) => format!("{:.4}", v),
+            Value::Text(s) => s.clone(),
+            Value::Blob(b) => format!("<blob {} bytes>", b.len()),
+        }
+    }
+}
+
+/// Borrowed parameter value for zero-allocation prepared statement binding
+/// (mirrors sqlite3_bind_int64 / sqlite3_bind_text).
+#[derive(Debug, Clone, Copy)]
+pub enum ParamVal<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'a str),
+}
+
+impl<'a> ParamVal<'a> {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            ParamVal::Int(v) => Some(*v),
+            ParamVal::Real(v) => Some(*v as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            ParamVal::Real(v) => Some(*v),
+            ParamVal::Int(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&'a str> {
+        match self {
+            ParamVal::Text(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            ParamVal::Null => Value::Null,
+            ParamVal::Int(v) => Value::Integer(*v),
+            ParamVal::Real(v) => Value::Real(*v),
+            ParamVal::Text(s) => Value::Text((*s).to_string()),
+        }
+    }
+}
+
+pub type Row = Vec<Value>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    Ok,
+    Affected(usize),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Row>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    pub pk_col: Option<usize>,
+}
+
+impl TableSchema {
+    pub fn new(name: String, columns: Vec<ColumnDef>) -> TableSchema {
+        let mut pk_col = None;
+        let mut i = 0;
+        while i < columns.len() {
+            if columns[i].primary_key {
+                pk_col = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        TableSchema {
+            name,
+            columns,
+            pk_col,
+        }
+    }
+
+    pub fn col_index(&self, col_name: &str) -> Option<usize> {
+        let target = col_name.to_ascii_lowercase();
+        let mut i = 0;
+        while i < self.columns.len() {
+            if self.columns[i].name.to_ascii_lowercase() == target {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn column_kinds(&self) -> Vec<ColumnKind> {
+        let mut kinds = Vec::with_capacity(self.columns.len());
+        let mut i = 0;
+        while i < self.columns.len() {
+            let k = match self.columns[i].data_type {
+                DataType::Integer => ColumnKind::Integer,
+                DataType::Real => ColumnKind::Real,
+                DataType::Text => ColumnKind::Text,
+                DataType::Blob => ColumnKind::Blob,
+            };
+            kinds.push(k);
+            i += 1;
+        }
+        kinds
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub schema: TableSchema,
+    pub store: TableStore,
+}
+
+impl Table {
+    pub fn new(schema: TableSchema) -> Table {
+        let kinds = schema.column_kinds();
+        let store = TableStore::new(&kinds, schema.pk_col);
+        Table { schema, store }
+    }
+
+    pub fn read_value(&self, col: usize, slot: usize) -> Value {
+        match &self.store.columns[col] {
+            btree::ColumnStore::Integer(v) => Value::Integer(v[slot]),
+            btree::ColumnStore::Real(v) => Value::Real(v[slot]),
+            btree::ColumnStore::Text { .. } => {
+                Value::Text(self.store.columns[col].get_text(slot).to_string())
+            }
+            btree::ColumnStore::Blob { .. } => {
+                Value::Blob(self.store.columns[col].get_blob(slot).to_vec())
+            }
+        }
+    }
+
+    pub fn read_row(&self, slot: usize, proj_cols: &[usize]) -> Row {
+        let mut row = Vec::with_capacity(proj_cols.len());
+        let mut i = 0;
+        while i < proj_cols.len() {
+            row.push(self.read_value(proj_cols[i], slot));
+            i += 1;
+        }
+        row
+    }
+
+    pub fn read_full_row(&self, slot: usize) -> Row {
+        let ncols = self.schema.columns.len();
+        let mut row = Vec::with_capacity(ncols);
+        let mut c = 0;
+        while c < ncols {
+            row.push(self.read_value(c, slot));
+            c += 1;
+        }
+        row
+    }
+
+    pub fn write_value(&mut self, col: usize, slot: usize, val: &Value) {
+        match val {
+            Value::Integer(v) => self.store.columns[col].set_int(slot, *v),
+            Value::Real(v) => self.store.columns[col].set_real(slot, *v),
+            Value::Text(s) => self.store.columns[col].set_text(slot, s.as_str()),
+            Value::Blob(b) => self.store.columns[col].set_blob(slot, b.as_slice()),
+            Value::Null => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoEntry {
+    Insert {
+        table_name: String,
+        pk: i64,
+    },
+    UpdateInt {
+        table_name: String,
+        slot: usize,
+        col: usize,
+        old_val: i64,
+    },
+    UpdateRow {
+        table_name: String,
+        slot: usize,
+        old_row: Row,
+    },
+    Delete {
+        table_name: String,
+        pk: i64,
+        old_row: Row,
+    },
+}

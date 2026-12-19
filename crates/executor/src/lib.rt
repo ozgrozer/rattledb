@@ -1,8 +1,15 @@
 #![targets("x86_64-linux")]
+#![dialect(Rust)]
 
-// executor: binds AST to schema, specializes each statement into a direct
-// execution plan (no bytecode VM), SIMD vectorized scans/filters/aggregates,
-// transactions. See docs/architecture.md. Skeleton: to be implemented.
+// executor: schema catalog, specialized direct query plans, transactions, and tests.
+
+pub mod catalog;
+pub mod engine;
+pub mod tests;
+
+pub use catalog::{ParamVal, QueryResult, Row, Table, TableSchema, Value};
+pub use engine::{Database, PreparedStmt};
+pub use tests::run_all_tests;
 
 pub fn page_size() -> usize {
     btree::PAGE_SIZE
