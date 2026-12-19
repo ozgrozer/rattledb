@@ -37,7 +37,7 @@ interface Session {
   lastUsed: number;
 }
 
-const TX_BEGIN = /^\s*begin\b(\s+(deferred|immediate|exclusive))?\s*;?\s*$/i;
+const TX_BEGIN = /^\s*begin\b(\s+(deferred|immediate|exclusive))?(\s+transaction)?\s*;?\s*$/i;
 const TX_COMMIT = /^\s*(commit|end)\b(\s+transaction)?\s*;?\s*$/i;
 const TX_ROLLBACK = /^\s*rollback\s*(transaction)?\s*;?\s*$/i;
 const TX_ANY = /^\s*(begin|commit|end|rollback|savepoint|release)\b/i;
@@ -152,6 +152,7 @@ export class MockRattleDBServer {
     }
     const columns = st.columns().map((c) => c.name);
     try {
+      const dml = /^\s*(insert|update|delete|replace)\b/i.test(sql);
       if (columns.length > 0) {
         st.setReturnArrays(true);
         st.setReadBigInts(true);
@@ -168,13 +169,17 @@ export class MockRattleDBServer {
           }),
         );
         if (method === "get") rows = rows.slice(0, 1);
-        return { rows, columns, changes: 0, lastInsertRowid: this.lastRowid() };
+        // DML ... RETURNING reports changes like SQLite changes(); other row-returning
+        // statements report 0 (docs/wire-protocol.md).
+        const changes = dml ? Number((this.db.prepare("select changes() as c").get() as { c: number }).c) : 0;
+        return { rows, columns, changes, lastInsertRowid: this.lastRowid() };
       }
       const r = st.run(...params);
       return {
         rows: [],
         columns: [],
-        changes: Number(r.changes),
+        // Non-DML statements (DDL, SAVEPOINT, ...) report 0 rather than a stale changes().
+        changes: dml ? Number(r.changes) : 0,
         lastInsertRowid: Number(r.lastInsertRowid),
       };
     } catch (e) {
