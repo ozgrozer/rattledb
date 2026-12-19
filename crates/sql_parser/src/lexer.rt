@@ -1,4 +1,5 @@
-// Fast single-pass ASCII SQL tokenizer.
+// Fast single-pass SQL tokenizer supporting SQLite/Drizzle syntax:
+// double-quoted "identifiers", backtick `identifiers`, ? and $1/$2 parameters.
 
 use crate::ast::ParseError;
 
@@ -11,6 +12,7 @@ pub enum TokenKind {
     Alter,
     Add,
     Column,
+    Rename,
     Index,
     Unique,
     On,
@@ -20,7 +22,13 @@ pub enum TokenKind {
     Exists,
     Primary,
     Key,
+    Autoincrement,
+    Default,
+    CurrentTimestamp,
+    References,
     Null,
+    True,
+    False,
     Integer,
     Real,
     Text,
@@ -28,6 +36,10 @@ pub enum TokenKind {
     Insert,
     Into,
     Values,
+    Conflict,
+    Do,
+    Nothing,
+    Returning,
     Select,
     Distinct,
     From,
@@ -55,9 +67,16 @@ pub enum TokenKind {
     Set,
     Delete,
     Begin,
+    Deferred,
+    Immediate,
+    Exclusive,
     Commit,
+    End,
     Rollback,
     Transaction,
+    Savepoint,
+    Release,
+    To,
     Pragma,
     Count,
     Sum,
@@ -79,6 +98,7 @@ pub enum TokenKind {
     Semicolon,
     Star,
     Question,
+    PosParam(usize),
     Eq,
     Ne,
     Lt,
@@ -96,6 +116,28 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub pos: usize,
+}
+
+fn scan_quoted(input: &str, bytes: &[u8], start: usize, quote: u8, label: &str) -> Result<(String, usize), ParseError> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut seg_start = i;
+    let mut out = String::new();
+    while i < len {
+        if bytes[i] == quote {
+            out.push_str(&input[seg_start..i]);
+            if i + 1 < len && bytes[i + 1] == quote {
+                out.push(quote as char);
+                i += 2;
+                seg_start = i;
+            } else {
+                return Ok((out, i + 1));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Err(ParseError::new(start, format!("unterminated {}", label)))
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
@@ -119,6 +161,23 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             }
             continue;
         }
+        // Skip /* ... */ block comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(ParseError::new(i, "unterminated block comment".to_string()));
+            }
+            continue;
+        }
 
         let start = i;
         match b {
@@ -128,11 +187,45 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             b'.' => { tokens.push(Token { kind: TokenKind::Dot, pos: start }); i += 1; }
             b';' => { tokens.push(Token { kind: TokenKind::Semicolon, pos: start }); i += 1; }
             b'*' => { tokens.push(Token { kind: TokenKind::Star, pos: start }); i += 1; }
-            b'?' => { tokens.push(Token { kind: TokenKind::Question, pos: start }); i += 1; }
             b'+' => { tokens.push(Token { kind: TokenKind::Plus, pos: start }); i += 1; }
             b'-' => { tokens.push(Token { kind: TokenKind::Minus, pos: start }); i += 1; }
             b'/' => { tokens.push(Token { kind: TokenKind::Slash, pos: start }); i += 1; }
             b'=' => { tokens.push(Token { kind: TokenKind::Eq, pos: start }); i += 1; }
+            b'?' => {
+                i += 1;
+                if i < len && bytes[i].is_ascii_digit() {
+                    let num_start = i;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let n = input[num_start..i]
+                        .parse::<usize>()
+                        .map_err(|_| ParseError::new(start, "invalid parameter index".to_string()))?;
+                    if n == 0 {
+                        return Err(ParseError::new(start, "parameter index must be >= 1".to_string()));
+                    }
+                    tokens.push(Token { kind: TokenKind::PosParam(n), pos: start });
+                } else {
+                    tokens.push(Token { kind: TokenKind::Question, pos: start });
+                }
+            }
+            b'$' => {
+                i += 1;
+                let num_start = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == num_start {
+                    return Err(ParseError::new(start, "expected parameter number after '$'".to_string()));
+                }
+                let n = input[num_start..i]
+                    .parse::<usize>()
+                    .map_err(|_| ParseError::new(start, "invalid parameter index".to_string()))?;
+                if n == 0 {
+                    return Err(ParseError::new(start, "parameter index must be >= 1".to_string()));
+                }
+                tokens.push(Token { kind: TokenKind::PosParam(n), pos: start });
+            }
             b'!' => {
                 if i + 1 < len && bytes[i + 1] == b'=' {
                     tokens.push(Token { kind: TokenKind::Ne, pos: start });
@@ -163,28 +256,19 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 }
             }
             b'\'' => {
-                i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < len {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
-                            s.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        s.push(bytes[i] as char);
-                        i += 1;
-                    }
-                }
-                if !closed {
-                    return Err(ParseError::new(start, "unterminated string literal".to_string()));
-                }
+                let (s, next_i) = scan_quoted(input, bytes, start, b'\'', "string literal")?;
+                i = next_i;
                 tokens.push(Token { kind: TokenKind::StrLit(s), pos: start });
+            }
+            b'"' => {
+                let (s, next_i) = scan_quoted(input, bytes, start, b'"', "quoted identifier")?;
+                i = next_i;
+                tokens.push(Token { kind: TokenKind::Ident(s), pos: start });
+            }
+            b'`' => {
+                let (s, next_i) = scan_quoted(input, bytes, start, b'`', "backtick identifier")?;
+                i = next_i;
+                tokens.push(Token { kind: TokenKind::Ident(s), pos: start });
             }
             b'0'..=b'9' => {
                 let mut is_float = false;
@@ -241,6 +325,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "ALTER" => TokenKind::Alter,
         "ADD" => TokenKind::Add,
         "COLUMN" => TokenKind::Column,
+        "RENAME" => TokenKind::Rename,
         "INDEX" => TokenKind::Index,
         "UNIQUE" => TokenKind::Unique,
         "ON" => TokenKind::On,
@@ -250,14 +335,24 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "EXISTS" => TokenKind::Exists,
         "PRIMARY" => TokenKind::Primary,
         "KEY" => TokenKind::Key,
+        "AUTOINCREMENT" => TokenKind::Autoincrement,
+        "DEFAULT" => TokenKind::Default,
+        "CURRENT_TIMESTAMP" => TokenKind::CurrentTimestamp,
+        "REFERENCES" => TokenKind::References,
         "NULL" => TokenKind::Null,
-        "INTEGER" | "INT" => TokenKind::Integer,
-        "REAL" | "FLOAT" | "DOUBLE" => TokenKind::Real,
-        "TEXT" | "VARCHAR" => TokenKind::Text,
+        "TRUE" => TokenKind::True,
+        "FALSE" => TokenKind::False,
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" => TokenKind::Integer,
+        "REAL" | "FLOAT" | "DOUBLE" | "NUMERIC" => TokenKind::Real,
+        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "CLOB" => TokenKind::Text,
         "BLOB" => TokenKind::Blob,
         "INSERT" => TokenKind::Insert,
         "INTO" => TokenKind::Into,
         "VALUES" => TokenKind::Values,
+        "CONFLICT" => TokenKind::Conflict,
+        "DO" => TokenKind::Do,
+        "NOTHING" => TokenKind::Nothing,
+        "RETURNING" => TokenKind::Returning,
         "SELECT" => TokenKind::Select,
         "DISTINCT" => TokenKind::Distinct,
         "FROM" => TokenKind::From,
@@ -285,9 +380,16 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "SET" => TokenKind::Set,
         "DELETE" => TokenKind::Delete,
         "BEGIN" => TokenKind::Begin,
+        "DEFERRED" => TokenKind::Deferred,
+        "IMMEDIATE" => TokenKind::Immediate,
+        "EXCLUSIVE" => TokenKind::Exclusive,
         "COMMIT" => TokenKind::Commit,
+        "END" => TokenKind::End,
         "ROLLBACK" => TokenKind::Rollback,
         "TRANSACTION" => TokenKind::Transaction,
+        "SAVEPOINT" => TokenKind::Savepoint,
+        "RELEASE" => TokenKind::Release,
+        "TO" => TokenKind::To,
         "PRAGMA" => TokenKind::Pragma,
         "COUNT" => TokenKind::Count,
         "SUM" => TokenKind::Sum,

@@ -9,11 +9,23 @@ pub enum DataType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum DefaultExpr {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    CurrentTimestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
     pub primary_key: bool,
     pub not_null: bool,
+    pub autoincrement: bool,
+    pub unique: bool,
+    pub default_val: Option<DefaultExpr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +71,8 @@ pub enum Expr {
         column: String,
     },
     Param(usize),
+    Default,
+    CurrentTimestamp,
     UnaryNeg(Box<Expr>),
     Not(Box<Expr>),
     Binary {
@@ -170,10 +184,28 @@ pub struct DropIndexStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictAction {
+    DoNothing,
+    DoUpdate {
+        assignments: Vec<Assignment>,
+        selection: Option<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflictClause {
+    pub target_columns: Vec<String>,
+    pub action: OnConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub values: Vec<Expr>,
+    pub extra_rows: Vec<Vec<Expr>>,
+    pub on_conflict: Option<OnConflictClause>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +221,8 @@ pub struct SelectStmt {
     pub order_by: Option<OrderBy>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub limit_param: Option<usize>,
+    pub offset_param: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,12 +230,14 @@ pub struct UpdateStmt {
     pub table: String,
     pub assignments: Vec<Assignment>,
     pub selection: Option<Expr>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
     pub table: String,
     pub selection: Option<Expr>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +245,7 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     DropTable(DropTableStmt),
     AlterTable(AlterTableStmt),
+    RenameTable { old_name: String, new_name: String },
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
     Explain(Box<Statement>),
@@ -219,6 +256,9 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Pragma { name: String, value: Option<String> },
 }
 

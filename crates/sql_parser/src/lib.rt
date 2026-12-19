@@ -1,16 +1,18 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-// sql_parser: hand-written SQL tokenizer and recursive-descent parser.
+// sql_parser: zero-dependency SQLite-compatible SQL lexer, AST, and recursive-descent parser.
 
 pub mod ast;
+pub mod expr;
 pub mod lexer;
 pub mod parser;
 
 pub use ast::{
     AggFunc, AlterTableStmt, Assignment, BinOp, ColumnDef, CreateIndexStmt, CreateTableStmt,
-    DataType, DeleteStmt, DropIndexStmt, DropTableStmt, Expr, InsertStmt, JoinClause, JoinKind,
-    Literal, OrderBy, ParseError, SelectItem, SelectStmt, Statement, UpdateStmt,
+    DataType, DefaultExpr, DeleteStmt, DropIndexStmt, DropTableStmt, Expr, InsertStmt, JoinClause,
+    JoinKind, Literal, OnConflictAction, OnConflictClause, OrderBy, ParseError, SelectItem,
+    SelectStmt, Statement, UpdateStmt,
 };
 pub use lexer::{Token, TokenKind, tokenize};
 pub use parser::{Parser, parse_script, parse_sql};

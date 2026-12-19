@@ -1,0 +1,284 @@
+// Recursive-descent SQL expression parser for RattleDB.
+
+use crate::ast::{AggFunc, BinOp, Expr, Literal, ParseError};
+use crate::lexer::TokenKind;
+use crate::parser::Parser;
+
+impl Parser {
+    pub(crate) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_and()?;
+        while self.eat(&TokenKind::Or) {
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Or,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_not()?;
+        while self.eat(&TokenKind::And) {
+            let right = self.parse_not()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::And,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr, ParseError> {
+        if self.eat(&TokenKind::Not) {
+            let inner = self.parse_not()?;
+            Ok(Expr::Not(Box::new(inner)))
+        } else {
+            self.parse_comparison()
+        }
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
+        let left = self.parse_additive()?;
+
+        // IS [NOT] NULL
+        if self.eat(&TokenKind::Is) {
+            let negated = self.eat(&TokenKind::Not);
+            self.expect(TokenKind::Null, "NULL")?;
+            return Ok(Expr::IsNull {
+                expr: Box::new(left),
+                negated,
+            });
+        }
+
+        // [NOT] IN (...) / [NOT] LIKE ...
+        if self.peek() == &TokenKind::Not
+            && (self.peek_next() == &TokenKind::In || self.peek_next() == &TokenKind::Like)
+        {
+            self.advance(); // NOT
+            if self.eat(&TokenKind::In) {
+                return self.parse_in_list(left, true);
+            }
+            if self.eat(&TokenKind::Like) {
+                let pat = self.parse_additive()?;
+                return Ok(Expr::Like {
+                    expr: Box::new(left),
+                    pattern: Box::new(pat),
+                    negated: true,
+                });
+            }
+        }
+
+        if self.eat(&TokenKind::In) {
+            return self.parse_in_list(left, false);
+        }
+
+        if self.eat(&TokenKind::Like) {
+            let pat = self.parse_additive()?;
+            return Ok(Expr::Like {
+                expr: Box::new(left),
+                pattern: Box::new(pat),
+                negated: false,
+            });
+        }
+
+        if self.eat(&TokenKind::Between) {
+            let low = self.parse_additive()?;
+            self.expect(TokenKind::And, "AND")?;
+            let high = self.parse_additive()?;
+            return Ok(Expr::Between {
+                expr: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+            });
+        }
+
+        let op = match self.peek() {
+            TokenKind::Eq => Some(BinOp::Eq),
+            TokenKind::Ne => Some(BinOp::Ne),
+            TokenKind::Lt => Some(BinOp::Lt),
+            TokenKind::Le => Some(BinOp::Le),
+            TokenKind::Gt => Some(BinOp::Gt),
+            TokenKind::Ge => Some(BinOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.advance();
+            let right = self.parse_additive()?;
+            Ok(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            })
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_in_list(&mut self, left: Expr, negated: bool) -> Result<Expr, ParseError> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut list = Vec::new();
+        if *self.peek() != TokenKind::RParen {
+            loop {
+                list.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
+        Ok(Expr::InList {
+            expr: Box::new(left),
+            list,
+            negated,
+        })
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                TokenKind::Plus => Some(BinOp::Add),
+                TokenKind::Minus => Some(BinOp::Sub),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_multiplicative()?;
+                left = Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                TokenKind::Star => Some(BinOp::Mul),
+                TokenKind::Slash => Some(BinOp::Div),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_unary()?;
+                left = Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        if self.eat(&TokenKind::Minus) {
+            let inner = self.parse_unary()?;
+            Ok(Expr::UnaryNeg(Box::new(inner)))
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        let p = self.current_pos();
+        match self.peek().clone() {
+            TokenKind::IntLit(v) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Integer(v)))
+            }
+            TokenKind::FloatLit(v) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Real(v)))
+            }
+            TokenKind::StrLit(s) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Text(s)))
+            }
+            TokenKind::Null => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Null))
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Integer(1)))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Integer(0)))
+            }
+            TokenKind::Default => {
+                self.advance();
+                Ok(Expr::Default)
+            }
+            TokenKind::CurrentTimestamp => {
+                self.advance();
+                Ok(Expr::CurrentTimestamp)
+            }
+            TokenKind::Question => {
+                self.advance();
+                let idx = self.next_param;
+                self.next_param += 1;
+                Ok(Expr::Param(idx))
+            }
+            TokenKind::PosParam(n) => {
+                self.advance();
+                Ok(Expr::Param(n - 1))
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let e = self.parse_expr()?;
+                self.expect(TokenKind::RParen, "')'")?;
+                Ok(e)
+            }
+            TokenKind::Count if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::CountAll, AggFunc::CountCol)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Sum if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::Sum, AggFunc::Sum)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Avg if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::Avg, AggFunc::Avg)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Min if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::Min, AggFunc::Min)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Max if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::Max, AggFunc::Max)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                if self.eat(&TokenKind::Dot) {
+                    let col = self.expect_ident()?;
+                    Ok(Expr::QualifiedColumn {
+                        table: name,
+                        column: col,
+                    })
+                } else {
+                    Ok(Expr::Column(name))
+                }
+            }
+            _ => Err(ParseError::new(p, "expected expression".to_string())),
+        }
+    }
+}
