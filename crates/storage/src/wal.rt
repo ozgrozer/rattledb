@@ -1,0 +1,214 @@
+// Write-Ahead Log (WAL) supporting :memory:, WAL NORMAL, and WAL FULL.
+//
+// Frame wire format (24-byte header + payload):
+//   [0..4]   magic (0x57414C31 = "WAL1")
+//   [4..12]  lsn (u64 LE)
+//   [12]     kind (u8: WalRecordKind)
+//   [13..16] reserved (3 bytes)
+//   [16..20] payload_len (u32 LE)
+//   [20..24] checksum32 (FNV-1a folded u32 LE over header[0..20] + payload)
+//   [24..]   payload bytes
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use crate::page::{fnv1a_64, read_u32_le, read_u64_le, write_u32_le, write_u64_le};
+use crate::pager::DurabilityMode;
+
+pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
+pub const WAL_HEADER_SIZE: usize = 24;
+const WAL_BUFFER_FLUSH_THRESHOLD: usize = 65536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalRecordKind {
+    CreateTable = 1,
+    DropTable = 2,
+    Insert = 3,
+    Update = 4,
+    Delete = 5,
+    Commit = 6,
+    Checkpoint = 7,
+}
+
+impl WalRecordKind {
+    pub fn from_u8(v: u8) -> Option<WalRecordKind> {
+        match v {
+            1 => Some(WalRecordKind::CreateTable),
+            2 => Some(WalRecordKind::DropTable),
+            3 => Some(WalRecordKind::Insert),
+            4 => Some(WalRecordKind::Update),
+            5 => Some(WalRecordKind::Delete),
+            6 => Some(WalRecordKind::Commit),
+            7 => Some(WalRecordKind::Checkpoint),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WalRecord {
+    pub lsn: u64,
+    pub kind: WalRecordKind,
+    pub payload: Vec<u8>,
+}
+
+pub struct Wal {
+    pub mode: DurabilityMode,
+    file: Option<File>,
+    write_offset: u64,
+    next_lsn: u64,
+    buf: Vec<u8>,
+}
+
+impl Wal {
+    pub fn open_memory() -> Wal {
+        Wal {
+            mode: DurabilityMode::Memory,
+            file: None,
+            write_offset: 0,
+            next_lsn: 1,
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn open_file(db_path: &str, mode: DurabilityMode) -> io::Result<Wal> {
+        if mode == DurabilityMode::Memory {
+            return Ok(Wal::open_memory());
+        }
+        let wal_path = format!("{}-wal", db_path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&wal_path)?;
+
+        Ok(Wal {
+            mode,
+            file: Some(file),
+            write_offset: 0,
+            next_lsn: 1,
+            buf: Vec::with_capacity(WAL_BUFFER_FLUSH_THRESHOLD + 4096),
+        })
+    }
+
+    pub fn append(&mut self, kind: WalRecordKind, payload: &[u8]) -> io::Result<u64> {
+        if self.mode == DurabilityMode::Memory {
+            return Ok(0);
+        }
+        let lsn = self.next_lsn;
+        self.next_lsn += 1;
+
+        let start = self.buf.len();
+        let total = WAL_HEADER_SIZE + payload.len();
+        self.buf.resize(start + total, 0);
+
+        write_u32_le(&mut self.buf, start, WAL_MAGIC);
+        write_u64_le(&mut self.buf, start + 4, lsn);
+        self.buf[start + 12] = kind as u8;
+        write_u32_le(&mut self.buf, start + 16, payload.len() as u32);
+        if !payload.is_empty() {
+            self.buf[start + WAL_HEADER_SIZE..start + total].copy_from_slice(payload);
+        }
+
+        let mut h = fnv1a_64(&self.buf[start..start + 20]);
+        if !payload.is_empty() {
+            h ^= fnv1a_64(payload);
+        }
+        let csum = ((h ^ (h >> 32)) & 0xffff_ffff) as u32;
+        write_u32_le(&mut self.buf, start + 20, csum);
+
+        if self.buf.len() >= WAL_BUFFER_FLUSH_THRESHOLD {
+            self.flush_buffer(false)?;
+        }
+        Ok(lsn)
+    }
+
+    pub fn commit(&mut self) -> io::Result<()> {
+        if self.mode == DurabilityMode::Memory {
+            return Ok(());
+        }
+        self.append(WalRecordKind::Commit, &[])?;
+        match self.mode {
+            DurabilityMode::Memory => Ok(()),
+            DurabilityMode::WalNormal => self.flush_buffer(false),
+            DurabilityMode::WalFull => self.flush_buffer(true),
+        }
+    }
+
+    pub fn flush_buffer(&mut self, sync: bool) -> io::Result<()> {
+        if let Some(ref file) = self.file {
+            if !self.buf.is_empty() {
+                file.write_all_at(&self.buf, self.write_offset)?;
+                self.write_offset += self.buf.len() as u64;
+                self.buf.clear();
+            }
+            if sync {
+                file.sync_data()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_truncate(&mut self) -> io::Result<()> {
+        if self.mode == DurabilityMode::Memory {
+            return Ok(());
+        }
+        self.flush_buffer(true)?;
+        if let Some(ref file) = self.file {
+            file.set_len(0)?;
+            file.sync_data()?;
+        }
+        self.write_offset = 0;
+        Ok(())
+    }
+
+    pub fn read_all_records(&mut self) -> io::Result<Vec<WalRecord>> {
+        let mut records = Vec::new();
+        let Some(ref file) = self.file else {
+            return Ok(records);
+        };
+
+        let mut offset: u64 = 0;
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        loop {
+            match file.read_exact_at(&mut hdr, offset) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            let magic = read_u32_le(&hdr, 0);
+            if magic != WAL_MAGIC {
+                break;
+            }
+            let lsn = read_u64_le(&hdr, 4);
+            let Some(kind) = WalRecordKind::from_u8(hdr[12]) else {
+                break;
+            };
+            let payload_len = read_u32_le(&hdr, 16) as usize;
+            let expected_csum = read_u32_le(&hdr, 20);
+
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                if file.read_exact_at(&mut payload, offset + WAL_HEADER_SIZE as u64).is_err() {
+                    break;
+                }
+            }
+
+            let mut h = fnv1a_64(&hdr[0..20]);
+            if payload_len > 0 {
+                h ^= fnv1a_64(&payload);
+            }
+            let actual_csum = ((h ^ (h >> 32)) & 0xffff_ffff) as u32;
+            if actual_csum != expected_csum {
+                break;
+            }
+
+            records.push(WalRecord { lsn, kind, payload });
+            offset += (WAL_HEADER_SIZE + payload_len) as u64;
+            if lsn >= self.next_lsn {
+                self.next_lsn = lsn + 1;
+            }
+        }
+        self.write_offset = offset;
+        Ok(records)
+    }
+}

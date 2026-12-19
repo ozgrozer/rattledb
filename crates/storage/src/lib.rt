@@ -1,7 +1,17 @@
 #![targets("x86_64-linux")]
+#![dialect(Rust)]
 
-// storage: 4 KiB page format, buffer pool over pread64/pwrite64, heap row
-// (slotted-page) layout, write-ahead log + fdatasync, database file header.
-// See docs/architecture.md. Skeleton: to be implemented.
+// storage: 4 KiB page format, buffer pool, pread64/pwrite64 pager, and WAL.
 
-pub const PAGE_SIZE: usize = 4096;
+pub mod buffer_pool;
+pub mod page;
+pub mod pager;
+pub mod wal;
+
+pub use buffer_pool::{BufferPool, Frame};
+pub use page::{
+    PAGE_HEADER_SIZE, PAGE_MAGIC, PAGE_SIZE, Page, PageKind, fnv1a_64, read_i64_le, read_u16_le,
+    read_u32_le, read_u64_le, write_i64_le, write_u16_le, write_u32_le, write_u64_le,
+};
+pub use pager::{DurabilityMode, Pager};
+pub use wal::{WAL_HEADER_SIZE, WAL_MAGIC, Wal, WalRecord, WalRecordKind};

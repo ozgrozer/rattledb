@@ -1,0 +1,146 @@
+// 4 KiB page layout with little-endian header and FNV-1a checksum.
+
+pub const PAGE_SIZE: usize = 4096;
+pub const PAGE_HEADER_SIZE: usize = 32;
+pub const PAGE_MAGIC: u32 = 0x5244_4231; // "RDB1"
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKind {
+    Free = 0,
+    Header = 1,
+    TableMeta = 2,
+    BTreeInternal = 3,
+    BTreeLeaf = 4,
+    ColumnData = 5,
+}
+
+impl PageKind {
+    pub fn from_u8(v: u8) -> PageKind {
+        match v {
+            1 => PageKind::Header,
+            2 => PageKind::TableMeta,
+            3 => PageKind::BTreeInternal,
+            4 => PageKind::BTreeLeaf,
+            5 => PageKind::ColumnData,
+            _ => PageKind::Free,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub id: u32,
+    pub data: Vec<u8>,
+}
+
+impl Page {
+    pub fn new(id: u32, kind: PageKind) -> Page {
+        let mut data = vec![0u8; PAGE_SIZE];
+        write_u32_le(&mut data, 0, PAGE_MAGIC);
+        data[4] = kind as u8;
+        write_u32_le(&mut data, 16, id);
+        let mut page = Page { id, data };
+        page.stamp_checksum();
+        page
+    }
+
+    pub fn from_bytes(id: u32, data: Vec<u8>) -> Page {
+        Page { id, data }
+    }
+
+    pub fn kind(&self) -> PageKind {
+        PageKind::from_u8(self.data[4])
+    }
+
+    pub fn set_kind(&mut self, kind: PageKind) {
+        self.data[4] = kind as u8;
+    }
+
+    pub fn item_count(&self) -> u16 {
+        read_u16_le(&self.data, 6)
+    }
+
+    pub fn set_item_count(&mut self, count: u16) {
+        write_u16_le(&mut self.data, 6, count);
+    }
+
+    pub fn lsn(&self) -> u64 {
+        read_u64_le(&self.data, 24)
+    }
+
+    pub fn set_lsn(&mut self, lsn: u64) {
+        write_u64_le(&mut self.data, 24, lsn);
+    }
+
+    pub fn compute_checksum(&self) -> u64 {
+        fnv1a_64(&self.data[16..PAGE_SIZE])
+    }
+
+    pub fn stamp_checksum(&mut self) {
+        let sum = self.compute_checksum();
+        write_u64_le(&mut self.data, 8, sum);
+    }
+
+    pub fn verify_checksum(&self) -> bool {
+        if self.data.len() != PAGE_SIZE {
+            return false;
+        }
+        if read_u32_le(&self.data, 0) != PAGE_MAGIC {
+            return false;
+        }
+        read_u64_le(&self.data, 8) == self.compute_checksum()
+    }
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+pub fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    (buf[off] as u16) | ((buf[off + 1] as u16) << 8)
+}
+
+pub fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off] = (v & 0xff) as u8;
+    buf[off + 1] = ((v >> 8) & 0xff) as u8;
+}
+
+pub fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8)
+        | ((buf[off + 2] as u32) << 16)
+        | ((buf[off + 3] as u32) << 24)
+}
+
+pub fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off] = (v & 0xff) as u8;
+    buf[off + 1] = ((v >> 8) & 0xff) as u8;
+    buf[off + 2] = ((v >> 16) & 0xff) as u8;
+    buf[off + 3] = ((v >> 24) & 0xff) as u8;
+}
+
+pub fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    let lo = read_u32_le(buf, off) as u64;
+    let hi = read_u32_le(buf, off + 4) as u64;
+    lo | (hi << 32)
+}
+
+pub fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    write_u32_le(buf, off, (v & 0xffff_ffff) as u32);
+    write_u32_le(buf, off + 4, ((v >> 32) & 0xffff_ffff) as u32);
+}
+
+pub fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    read_u64_le(buf, off) as i64
+}
+
+pub fn write_i64_le(buf: &mut [u8], off: usize, v: i64) {
+    write_u64_le(buf, off, v as u64);
+}

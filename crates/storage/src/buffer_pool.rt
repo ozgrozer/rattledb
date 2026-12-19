@@ -1,0 +1,155 @@
+// Heap-backed 4 KiB page buffer pool with dirty tracking and LRU eviction.
+
+use std::collections::HashMap;
+use crate::page::{Page, PageKind};
+
+pub struct Frame {
+    pub page: Page,
+    pub dirty: bool,
+    pub pin_count: u32,
+    pub last_used: u64,
+}
+
+pub struct BufferPool {
+    frames: Vec<Frame>,
+    page_to_frame: HashMap<u32, usize>,
+    capacity: usize,
+    tick: u64,
+    next_page_id: u32,
+}
+
+impl BufferPool {
+    pub fn new(capacity: usize) -> BufferPool {
+        let cap = if capacity < 16 { 16 } else { capacity };
+        BufferPool {
+            frames: Vec::with_capacity(cap.min(4096)),
+            page_to_frame: HashMap::new(),
+            capacity: cap,
+            tick: 0,
+            next_page_id: 1,
+        }
+    }
+
+    pub fn set_next_page_id(&mut self, next_id: u32) {
+        if next_id > self.next_page_id {
+            self.next_page_id = next_id;
+        }
+    }
+
+    pub fn page_count(&self) -> u32 {
+        self.next_page_id
+    }
+
+    pub fn contains(&self, page_id: u32) -> bool {
+        self.page_to_frame.contains_key(&page_id)
+    }
+
+    pub fn alloc_page(&mut self, kind: PageKind) -> u32 {
+        let id = self.next_page_id;
+        self.next_page_id += 1;
+        let page = Page::new(id, kind);
+        self.insert_page(page, true);
+        id
+    }
+
+    pub fn insert_page(&mut self, page: Page, dirty: bool) -> Option<Page> {
+        let id = page.id;
+        self.tick += 1;
+        let now = self.tick;
+
+        if let Some(&idx) = self.page_to_frame.get(&id) {
+            self.frames[idx].page = page;
+            self.frames[idx].dirty = dirty;
+            self.frames[idx].last_used = now;
+            return None;
+        }
+
+        if self.frames.len() < self.capacity {
+            let idx = self.frames.len();
+            self.frames.push(Frame {
+                page,
+                dirty,
+                pin_count: 0,
+                last_used: now,
+            });
+            self.page_to_frame.insert(id, idx);
+            return None;
+        }
+
+        // Evict least-recently-used unpinned frame
+        let mut victim_idx: Option<usize> = None;
+        let mut best_tick = u64::MAX;
+        let mut i = 0;
+        while i < self.frames.len() {
+            if self.frames[i].pin_count == 0 && self.frames[i].last_used < best_tick {
+                best_tick = self.frames[i].last_used;
+                victim_idx = Some(i);
+            }
+            i += 1;
+        }
+
+        if let Some(v) = victim_idx {
+            let old_id = self.frames[v].page.id;
+            let was_dirty = self.frames[v].dirty;
+            self.page_to_frame.remove(&old_id);
+            let evicted = std::mem::replace(&mut self.frames[v].page, page);
+            self.frames[v].dirty = dirty;
+            self.frames[v].last_used = now;
+            self.page_to_frame.insert(id, v);
+            if was_dirty {
+                return Some(evicted);
+            }
+            return None;
+        }
+
+        // All frames pinned: grow pool
+        let idx = self.frames.len();
+        self.frames.push(Frame {
+            page,
+            dirty,
+            pin_count: 0,
+            last_used: now,
+        });
+        self.page_to_frame.insert(id, idx);
+        None
+    }
+
+    pub fn get_page(&mut self, page_id: u32) -> Option<&Page> {
+        let &idx = self.page_to_frame.get(&page_id)?;
+        self.tick += 1;
+        self.frames[idx].last_used = self.tick;
+        Some(&self.frames[idx].page)
+    }
+
+    pub fn get_page_mut(&mut self, page_id: u32) -> Option<&mut Page> {
+        let &idx = self.page_to_frame.get(&page_id)?;
+        self.tick += 1;
+        self.frames[idx].last_used = self.tick;
+        self.frames[idx].dirty = true;
+        Some(&mut self.frames[idx].page)
+    }
+
+    pub fn dirty_pages(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.frames.len() {
+            if self.frames[i].dirty {
+                out.push(self.frames[i].page.id);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn mark_clean(&mut self, page_id: u32) {
+        if let Some(&idx) = self.page_to_frame.get(&page_id) {
+            self.frames[idx].dirty = false;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.page_to_frame.clear();
+        self.next_page_id = 1;
+    }
+}

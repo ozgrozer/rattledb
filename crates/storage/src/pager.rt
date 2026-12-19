@@ -1,0 +1,138 @@
+// File-backed 4 KiB page pager using Rattle std::fs::File + pread64/pwrite64.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use crate::buffer_pool::BufferPool;
+use crate::page::{PAGE_SIZE, Page, PageKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilityMode {
+    Memory,
+    WalNormal,
+    WalFull,
+}
+
+pub struct Pager {
+    pub mode: DurabilityMode,
+    pub path: Option<String>,
+    file: Option<File>,
+    pub pool: BufferPool,
+}
+
+impl Pager {
+    pub fn open_memory(pool_capacity: usize) -> Pager {
+        let mut pool = BufferPool::new(pool_capacity);
+        let _ = pool.alloc_page(PageKind::Header);
+        Pager {
+            mode: DurabilityMode::Memory,
+            path: None,
+            file: None,
+            pool,
+        }
+    }
+
+    pub fn open_file(
+        path: &str,
+        mode: DurabilityMode,
+        pool_capacity: usize,
+    ) -> io::Result<Pager> {
+        if mode == DurabilityMode::Memory {
+            return Ok(Pager::open_memory(pool_capacity));
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)?;
+        let _ = file.lock();
+
+        let mut pool = BufferPool::new(pool_capacity);
+        let mut hdr = vec![0u8; PAGE_SIZE];
+        match file.read_exact_at(&mut hdr, 0) {
+            Ok(()) => {
+                let page = Page::from_bytes(1, hdr);
+                if page.verify_checksum() {
+                    pool.insert_page(page, false);
+                    pool.set_next_page_id(2);
+                } else {
+                    let fresh = Page::new(1, PageKind::Header);
+                    file.write_all_at(&fresh.data, 0)?;
+                    pool.insert_page(fresh, false);
+                    pool.set_next_page_id(2);
+                }
+            }
+            Err(_) => {
+                let fresh = Page::new(1, PageKind::Header);
+                file.write_all_at(&fresh.data, 0)?;
+                pool.insert_page(fresh, false);
+                pool.set_next_page_id(2);
+            }
+        }
+
+        Ok(Pager {
+            mode,
+            path: Some(path.to_string()),
+            file: Some(file),
+            pool,
+        })
+    }
+
+    pub fn read_page(&mut self, page_id: u32) -> io::Result<&Page> {
+        if !self.pool.contains(page_id) {
+            if let Some(ref file) = self.file {
+                let mut buf = vec![0u8; PAGE_SIZE];
+                let offset = ((page_id - 1) as u64) * (PAGE_SIZE as u64);
+                file.read_exact_at(&mut buf, offset)?;
+                let page = Page::from_bytes(page_id, buf);
+                if let Some(evicted) = self.pool.insert_page(page, false) {
+                    write_page_to_file(file, &evicted)?;
+                }
+            }
+        }
+        match self.pool.get_page(page_id) {
+            Some(p) => Ok(p),
+            None => Err(io::Error::from_errno(io::Errno(5))),
+        }
+    }
+
+    pub fn flush_dirty(&mut self) -> io::Result<()> {
+        let dirty_ids = self.pool.dirty_pages();
+        if dirty_ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref file) = self.file {
+            let mut i = 0;
+            while i < dirty_ids.len() {
+                let pid = dirty_ids[i];
+                if let Some(page) = self.pool.get_page_mut(pid) {
+                    page.stamp_checksum();
+                    write_page_to_file(file, page)?;
+                }
+                self.pool.mark_clean(pid);
+                i += 1;
+            }
+            file.sync_data()?;
+        } else {
+            let mut i = 0;
+            while i < dirty_ids.len() {
+                self.pool.mark_clean(dirty_ids[i]);
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_data(&self) -> io::Result<()> {
+        if let Some(ref file) = self.file {
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+}
+
+fn write_page_to_file(file: &File, page: &Page) -> io::Result<()> {
+    let offset = ((page.id - 1) as u64) * (PAGE_SIZE as u64);
+    file.write_all_at(&page.data, offset)
+}
