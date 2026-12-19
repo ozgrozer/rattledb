@@ -1,0 +1,5 @@
+# Pass-through for machine-local Rattle settings, like tests/outside in the Rattle repo.
+try-import %workspace%/../rattle/rattle/user.bazelrc
+
+# Fast, unchecked builds for development and benchmarking (no proofs are checked):
+#   bazel build //:rattledb_fast

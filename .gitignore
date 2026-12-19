@@ -1,0 +1,31 @@
+# Bazel
+/bazel-*
+/MODULE.bazel.lock
+user.bazelrc
+
+# Compiled benchmark binaries
+/bench/sqlite_bench
+*.o
+*.a
+*.so
+
+# Downloaded SQLite amalgamation (fetched by bench/build.sh)
+/bench/vendor/
+
+# Temporary benchmark database files and per-run outputs
+/bench/data/
+/bench/runs/
+/bench/*.raw.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# RattleDB database files
+*.rdb
+*.rdb-wal
+
+# Editor / OS noise
+*~
+*.swp
+.DS_Store
