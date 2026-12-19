@@ -10,6 +10,7 @@ pub mod eval;
 pub mod join;
 pub mod plan;
 pub mod tests;
+pub mod wal_codec;
 
 pub use catalog::{ParamVal, QueryResult, Row, Table, TableSchema, Value};
 pub use engine::Database;

@@ -28,6 +28,9 @@ pub enum WalRecordKind {
     Delete = 5,
     Commit = 6,
     Checkpoint = 7,
+    CreateIndex = 8,
+    DropIndex = 9,
+    AlterTable = 10,
 }
 
 impl WalRecordKind {
@@ -40,6 +43,9 @@ impl WalRecordKind {
             5 => Some(WalRecordKind::Delete),
             6 => Some(WalRecordKind::Commit),
             7 => Some(WalRecordKind::Checkpoint),
+            8 => Some(WalRecordKind::CreateIndex),
+            9 => Some(WalRecordKind::DropIndex),
+            10 => Some(WalRecordKind::AlterTable),
             _ => None,
         }
     }
@@ -133,6 +139,10 @@ impl Wal {
             DurabilityMode::WalNormal => self.flush_buffer(false),
             DurabilityMode::WalFull => self.flush_buffer(true),
         }
+    }
+
+    pub fn discard_unflushed(&mut self) {
+        self.buf.clear();
     }
 
     pub fn flush_buffer(&mut self, sync: bool) -> io::Result<()> {

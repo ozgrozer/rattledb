@@ -2,15 +2,14 @@
 
 use std::collections::HashMap;
 use sql_parser::{AlterTableStmt, CreateIndexStmt, CreateTableStmt, DropIndexStmt, DropTableStmt, Expr, Statement, parse_sql};
-use storage::{
-    DurabilityMode, Pager, Wal, WalRecordKind, write_i64_le, write_u32_le,
-};
+use storage::{DurabilityMode, Pager, Wal, WalRecordKind};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
 use crate::eval::{
-    eval_bool_expr, eval_int_cmp, eval_static_expr, eval_value_expr, exec_drain_select_plan,
+    eval_bool_expr, eval_const_or_param_i64, eval_int_cmp, eval_static_expr, eval_value_expr, exec_drain_select_plan,
     exec_select_plan, is_select_plan,
 };
 use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement, explain_plan};
+use crate::wal_codec;
 
 pub struct Database {
     pub tables: Vec<Option<Table>>,
@@ -21,7 +20,7 @@ pub struct Database {
     pub in_txn: bool,
     undo_log: Vec<UndoEntry>,
     pub last_changes: usize,
-    wal_scratch: Vec<u8>,
+    replaying: bool,
 }
 
 impl Database {
@@ -35,16 +34,19 @@ impl Database {
             in_txn: false,
             undo_log: Vec::new(),
             last_changes: 0,
-            wal_scratch: Vec::with_capacity(256),
+            replaying: false,
         }
     }
 
     pub fn open_file(path: &str, mode: DurabilityMode) -> Result<Database, String> {
         let pager = Pager::open_file(path, mode, 4096)
             .map_err(|e| format!("failed to open db file {}: {:?}", path, e))?;
-        let wal = Wal::open_file(path, mode)
+        let mut wal = Wal::open_file(path, mode)
             .map_err(|e| format!("failed to open wal file {}: {:?}", path, e))?;
-        Ok(Database {
+        let records = wal
+            .read_all_records()
+            .map_err(|e| format!("failed to read wal records: {:?}", e))?;
+        let mut db = Database {
             tables: Vec::new(),
             table_names: HashMap::new(),
             index_names: HashMap::new(),
@@ -53,8 +55,19 @@ impl Database {
             in_txn: false,
             undo_log: Vec::new(),
             last_changes: 0,
-            wal_scratch: Vec::with_capacity(256),
-        })
+            replaying: false,
+        };
+        if !records.is_empty() {
+            db.replaying = true;
+            let res = wal_codec::replay_wal_records(&mut db, &records);
+            db.replaying = false;
+            res?;
+        }
+        Ok(db)
+    }
+
+    pub fn checkpoint(&mut self) -> Result<(), String> {
+        wal_codec::checkpoint_database(self)
     }
 
     pub fn exec(&mut self, sql: &str) -> Result<QueryResult, String> {
@@ -192,14 +205,15 @@ impl Database {
                         old_val,
                     });
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(20, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, pk);
-                    write_i64_le(&mut self.wal_scratch, 12, new_val);
+                if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                    let row = {
+                        let table = self.table_ref(*table_idx)?;
+                        let s = table.store.pk_index.get(pk).unwrap() as usize;
+                        table.read_full_row(s)
+                    };
+                    let payload = wal_codec::encode_update(table_name, pk, &row);
                     self.wal
-                        .append(WalRecordKind::Update, &self.wal_scratch)
+                        .append(WalRecordKind::Update, &payload)
                         .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
                         self.wal
@@ -298,14 +312,20 @@ impl Database {
                         u += 1;
                     }
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(12, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
-                    self.wal
-                        .append(WalRecordKind::Update, &self.wal_scratch)
-                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                if changed > 0 && log_wal {
+                    let mut u = 0;
+                    while u < wal_updated_slots.len() {
+                        let s = wal_updated_slots[u];
+                        let (pk, row) = {
+                            let table = self.table_ref(*table_idx)?;
+                            (table.store.slot_pk[s], table.read_full_row(s))
+                        };
+                        let payload = wal_codec::encode_update(table_name, pk, &row);
+                        self.wal
+                            .append(WalRecordKind::Update, &payload)
+                            .map_err(|e| format!("wal append error: {:?}", e))?;
+                        u += 1;
+                    }
                     if !self.in_txn {
                         self.wal
                             .commit()
@@ -376,14 +396,20 @@ impl Database {
                         k += 1;
                     }
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(12, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
-                    self.wal
-                        .append(WalRecordKind::Update, &self.wal_scratch)
-                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                    let mut u = 0;
+                    while u < updates.len() {
+                        let s = updates[u].0;
+                        let (pk, row) = {
+                            let table = self.table_ref(*table_idx)?;
+                            (table.store.slot_pk[s], table.read_full_row(s))
+                        };
+                        let payload = wal_codec::encode_update(table_name, pk, &row);
+                        self.wal
+                            .append(WalRecordKind::Update, &payload)
+                            .map_err(|e| format!("wal append error: {:?}", e))?;
+                        u += 1;
+                    }
                     if !self.in_txn {
                         self.wal
                             .commit()
@@ -420,13 +446,10 @@ impl Database {
                         old_row,
                     });
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(12, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, pk);
+                if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                    let payload = wal_codec::encode_delete(table_name, pk);
                     self.wal
-                        .append(WalRecordKind::Delete, &self.wal_scratch)
+                        .append(WalRecordKind::Delete, &payload)
                         .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
                         self.wal
@@ -503,14 +526,15 @@ impl Database {
                         u += 1;
                     }
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(12, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
-                    self.wal
-                        .append(WalRecordKind::Delete, &self.wal_scratch)
-                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                if changed > 0 && log_wal {
+                    let mut d = 0;
+                    while d < wal_del_pks.len() {
+                        let payload = wal_codec::encode_delete(table_name, wal_del_pks[d]);
+                        self.wal
+                            .append(WalRecordKind::Delete, &payload)
+                            .map_err(|e| format!("wal append error: {:?}", e))?;
+                        d += 1;
+                    }
                     if !self.in_txn {
                         self.wal
                             .commit()
@@ -567,14 +591,15 @@ impl Database {
                         j += 1;
                     }
                 }
-                if changed > 0 && self.wal.mode != DurabilityMode::Memory {
-                    self.wal_scratch.clear();
-                    self.wal_scratch.resize(12, 0);
-                    write_u32_le(&mut self.wal_scratch, 0, *table_idx as u32);
-                    write_i64_le(&mut self.wal_scratch, 4, changed as i64);
-                    self.wal
-                        .append(WalRecordKind::Delete, &self.wal_scratch)
-                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                    let mut d = 0;
+                    while d < to_delete.len() {
+                        let payload = wal_codec::encode_delete(table_name, to_delete[d].0);
+                        self.wal
+                            .append(WalRecordKind::Delete, &payload)
+                            .map_err(|e| format!("wal append error: {:?}", e))?;
+                        d += 1;
+                    }
                     if !self.in_txn {
                         self.wal
                             .commit()
@@ -651,6 +676,17 @@ impl Database {
         let tidx = self.find_table_idx(&a.table)?;
         let table = self.table_mut(tidx)?;
         table.add_column(a.column.clone())?;
+        if !self.replaying && self.wal.mode != DurabilityMode::Memory {
+            let payload = wal_codec::encode_alter_table(&a.table, &a.column);
+            self.wal
+                .append(WalRecordKind::AlterTable, &payload)
+                .map_err(|e| format!("wal alter table error: {:?}", e))?;
+            if !self.in_txn {
+                self.wal
+                    .commit()
+                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+            }
+        }
         self.last_changes = 0;
         Ok(QueryResult::Ok)
     }
@@ -672,6 +708,17 @@ impl Database {
         let table = self.table_mut(tidx)?;
         table.add_index(ci.name.clone(), col_idx, ci.unique)?;
         self.index_names.insert(key, (tidx, ci.name.clone()));
+        if !self.replaying && self.wal.mode != DurabilityMode::Memory {
+            let payload = wal_codec::encode_create_index(&ci.name, &ci.table, &ci.column, ci.unique);
+            self.wal
+                .append(WalRecordKind::CreateIndex, &payload)
+                .map_err(|e| format!("wal create index error: {:?}", e))?;
+            if !self.in_txn {
+                self.wal
+                    .commit()
+                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+            }
+        }
         self.last_changes = 0;
         Ok(QueryResult::Ok)
     }
@@ -681,6 +728,17 @@ impl Database {
         if let Some((tidx, orig_name)) = self.index_names.remove(&key) {
             if let Ok(table) = self.table_mut(tidx) {
                 table.drop_index(&orig_name);
+            }
+            if !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                let payload = wal_codec::encode_drop_index(&di.name);
+                self.wal
+                    .append(WalRecordKind::DropIndex, &payload)
+                    .map_err(|e| format!("wal drop index error: {:?}", e))?;
+                if !self.in_txn {
+                    self.wal
+                        .commit()
+                        .map_err(|e| format!("wal commit error: {:?}", e))?;
+                }
             }
             self.last_changes = 0;
             Ok(QueryResult::Ok)
@@ -720,19 +778,14 @@ impl Database {
             self.table_ref(table_idx)?.store.next_auto_pk
         };
 
-        let write_wal = self.wal.mode != DurabilityMode::Memory;
-        if write_wal {
-            self.wal_scratch.clear();
-            self.wal_scratch.resize(12, 0);
-            write_u32_le(&mut self.wal_scratch, 0, table_idx as u32);
-            write_i64_le(&mut self.wal_scratch, 4, pk);
-        }
-
+        let write_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
+        let wal_row: Option<Row>;
         {
             let table = self.table_mut(table_idx)?;
             let slot = table.store.alloc_slot(pk)? as usize;
             let ncols = table.schema.columns.len();
             let mut provided = vec![false; ncols];
+
             let mut i = 0;
             while i < col_map.len() {
                 let ci = col_map[i];
@@ -740,53 +793,28 @@ impl Database {
                 match &values[i] {
                     Expr::Param(pidx) => {
                         if *pidx >= params.len() {
+                            table.store.delete_by_pk(pk);
                             return Err(format!("missing parameter ?{}", pidx + 1));
                         }
                         match params[*pidx] {
-                            ParamVal::Int(v) => {
-                                table.store.columns[ci].set_int(slot, v);
-                                if write_wal {
-                                    let off = self.wal_scratch.len();
-                                    self.wal_scratch.resize(off + 8, 0);
-                                    write_i64_le(&mut self.wal_scratch, off, v);
-                                }
-                            }
+                            ParamVal::Int(v) => table.store.columns[ci].set_int(slot, v),
                             ParamVal::Real(v) => table.store.columns[ci].set_real(slot, v),
-                            ParamVal::Text(s) => {
-                                table.store.columns[ci].set_text(slot, s);
-                                if write_wal {
-                                    let b = s.as_bytes();
-                                    let off = self.wal_scratch.len();
-                                    self.wal_scratch.resize(off + 4 + b.len(), 0);
-                                    write_u32_le(&mut self.wal_scratch, off, b.len() as u32);
-                                    self.wal_scratch[off + 4..off + 4 + b.len()].copy_from_slice(b);
-                                }
-                            }
+                            ParamVal::Text(s) => table.store.columns[ci].set_text(slot, s),
                             ParamVal::Null => table.store.set_null(ci, slot, true),
                         }
                     }
-                    Expr::Literal(Literal::Integer(v)) => {
+                    Expr::Literal(sql_parser::Literal::Integer(v)) => {
                         table.store.columns[ci].set_int(slot, *v);
-                        if write_wal {
-                            let off = self.wal_scratch.len();
-                            self.wal_scratch.resize(off + 8, 0);
-                            write_i64_le(&mut self.wal_scratch, off, *v);
-                        }
                     }
-                    Expr::Literal(Literal::Real(v)) => {
+                    Expr::Literal(sql_parser::Literal::Real(v)) => {
                         table.store.columns[ci].set_real(slot, *v);
                     }
-                    Expr::Literal(Literal::Text(s)) => {
+                    Expr::Literal(sql_parser::Literal::Text(s)) => {
                         table.store.columns[ci].set_text(slot, s.as_str());
-                        if write_wal {
-                            let b = s.as_bytes();
-                            let off = self.wal_scratch.len();
-                            self.wal_scratch.resize(off + 4 + b.len(), 0);
-                            write_u32_le(&mut self.wal_scratch, off, b.len() as u32);
-                            self.wal_scratch[off + 4..off + 4 + b.len()].copy_from_slice(b);
-                        }
                     }
-                    Expr::Literal(Literal::Null) => {}
+                    Expr::Literal(sql_parser::Literal::Null) => {
+                        table.store.set_null(ci, slot, true);
+                    }
                     other => {
                         let v = eval_static_expr(other, params)?;
                         table.write_value(ci, slot, &v);
@@ -794,6 +822,26 @@ impl Database {
                 }
                 i += 1;
             }
+            let mut c = 0;
+            while c < ncols {
+                if !provided[c] && pk_col != Some(c) {
+                    table.store.set_null(c, slot, true);
+                }
+                c += 1;
+            }
+            if let Some(pkc) = pk_col {
+                table.store.set_null(pkc, slot, false);
+                table.store.columns[pkc].set_int(slot, pk);
+            }
+            if let Err(e) = table.index_insert_slot(slot) {
+                table.store.delete_by_pk(pk);
+                return Err(e);
+            }
+            wal_row = if write_wal {
+                Some(table.read_full_row(slot))
+            } else {
+                None
+            };
         }
 
         if self.in_txn {
@@ -803,9 +851,10 @@ impl Database {
             });
         }
 
-        if write_wal {
+        if let Some(ref row) = wal_row {
+            let payload = wal_codec::encode_insert(table_name, pk, row);
             self.wal
-                .append(WalRecordKind::Insert, &self.wal_scratch)
+                .append(WalRecordKind::Insert, &payload)
                 .map_err(|e| format!("wal append error: {:?}", e))?;
             if !self.in_txn {
                 self.wal

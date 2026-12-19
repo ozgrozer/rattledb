@@ -1,0 +1,451 @@
+// Binary WAL record codec, crash-recovery replay, and checkpointing.
+
+use sql_parser::{
+    AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, DataType, DropIndexStmt,
+    DropTableStmt,
+};
+use storage::{
+    DurabilityMode, WalRecord, WalRecordKind, read_i64_le, read_u32_le, read_u64_le,
+    write_i64_le, write_u32_le, write_u64_le,
+};
+use crate::catalog::{Row, Value};
+use crate::engine::Database;
+
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    let off = buf.len();
+    buf.resize(off + 4, 0);
+    write_u32_le(buf, off, v);
+}
+
+fn push_i64(buf: &mut Vec<u8>, v: i64) {
+    let off = buf.len();
+    buf.resize(off + 8, 0);
+    write_i64_le(buf, off, v);
+}
+
+fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    let off = buf.len();
+    buf.resize(off + 8, 0);
+    write_u64_le(buf, off, v);
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    push_u32(buf, b.len() as u32);
+    buf.extend_from_slice(b);
+}
+
+fn push_col_def(buf: &mut Vec<u8>, col: &ColumnDef) {
+    push_str(buf, &col.name);
+    let dt: u8 = match col.data_type {
+        DataType::Integer => 1,
+        DataType::Real => 2,
+        DataType::Text => 3,
+        DataType::Blob => 4,
+    };
+    buf.push(dt);
+    let mut flags: u8 = 0;
+    if col.primary_key {
+        flags |= 1;
+    }
+    if col.not_null {
+        flags |= 2;
+    }
+    buf.push(flags);
+}
+
+fn push_value(buf: &mut Vec<u8>, val: &Value) {
+    match val {
+        Value::Null => buf.push(0),
+        Value::Integer(v) => {
+            buf.push(1);
+            push_i64(buf, *v);
+        }
+        Value::Real(f) => {
+            buf.push(2);
+            push_u64(buf, f.to_bits());
+        }
+        Value::Text(s) => {
+            buf.push(3);
+            push_str(buf, s);
+        }
+        Value::Blob(b) => {
+            buf.push(4);
+            push_u32(buf, b.len() as u32);
+            buf.extend_from_slice(b);
+        }
+    }
+}
+
+fn push_row(buf: &mut Vec<u8>, row: &[Value]) {
+    push_u32(buf, row.len() as u32);
+    let mut i = 0;
+    while i < row.len() {
+        push_value(buf, &row[i]);
+        i += 1;
+    }
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Cursor<'a> {
+        Cursor { data, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        if self.pos >= self.data.len() {
+            return Err("unexpected EOF in WAL record".to_string());
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        if self.pos + 4 > self.data.len() {
+            return Err("unexpected EOF reading u32 in WAL record".to_string());
+        }
+        let v = read_u32_le(self.data, self.pos);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        if self.pos + 8 > self.data.len() {
+            return Err("unexpected EOF reading i64 in WAL record".to_string());
+        }
+        let v = read_i64_le(self.data, self.pos);
+        self.pos += 8;
+        Ok(v)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        if self.pos + 8 > self.data.len() {
+            return Err("unexpected EOF reading u64 in WAL record".to_string());
+        }
+        let v = read_u64_le(self.data, self.pos);
+        self.pos += 8;
+        Ok(v)
+    }
+
+    fn read_str(&mut self) -> Result<String, String> {
+        let len = self.read_u32()? as usize;
+        if self.pos + len > self.data.len() {
+            return Err("unexpected EOF reading string in WAL record".to_string());
+        }
+        let s = match std::str::from_utf8(&self.data[self.pos..self.pos + len]) {
+            Ok(st) => st.to_string(),
+            Err(_) => return Err("invalid UTF-8 in WAL record".to_string()),
+        };
+        self.pos += len;
+        Ok(s)
+    }
+
+    fn read_col_def(&mut self) -> Result<ColumnDef, String> {
+        let name = self.read_str()?;
+        let dt = match self.read_u8()? {
+            1 => DataType::Integer,
+            2 => DataType::Real,
+            3 => DataType::Text,
+            4 => DataType::Blob,
+            _ => return Err("invalid column data type in WAL record".to_string()),
+        };
+        let flags = self.read_u8()?;
+        Ok(ColumnDef {
+            name,
+            data_type: dt,
+            primary_key: (flags & 1) != 0,
+            not_null: (flags & 2) != 0,
+        })
+    }
+
+    fn read_value(&mut self) -> Result<Value, String> {
+        match self.read_u8()? {
+            0 => Ok(Value::Null),
+            1 => Ok(Value::Integer(self.read_i64()?)),
+            2 => Ok(Value::Real(f64::from_bits(self.read_u64()?))),
+            3 => Ok(Value::Text(self.read_str()?)),
+            4 => {
+                let len = self.read_u32()? as usize;
+                if self.pos + len > self.data.len() {
+                    return Err("unexpected EOF reading blob in WAL record".to_string());
+                }
+                let b = self.data[self.pos..self.pos + len].to_vec();
+                self.pos += len;
+                Ok(Value::Blob(b))
+            }
+            _ => Err("invalid value tag in WAL record".to_string()),
+        }
+    }
+
+    fn read_row(&mut self) -> Result<Row, String> {
+        let len = self.read_u32()? as usize;
+        let mut row = Vec::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            row.push(self.read_value()?);
+            i += 1;
+        }
+        Ok(row)
+    }
+}
+
+pub fn encode_create_table(name: &str, columns: &[ColumnDef]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    push_str(&mut buf, name);
+    push_u32(&mut buf, columns.len() as u32);
+    let mut i = 0;
+    while i < columns.len() {
+        push_col_def(&mut buf, &columns[i]);
+        i += 1;
+    }
+    buf
+}
+
+pub fn decode_create_table(data: &[u8]) -> Result<CreateTableStmt, String> {
+    let mut cur = Cursor::new(data);
+    let name = cur.read_str()?;
+    let ncols = cur.read_u32()? as usize;
+    let mut columns = Vec::with_capacity(ncols);
+    let mut i = 0;
+    while i < ncols {
+        columns.push(cur.read_col_def()?);
+        i += 1;
+    }
+    Ok(CreateTableStmt {
+        name,
+        if_not_exists: true,
+        columns,
+    })
+}
+
+pub fn encode_drop_table(name: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(name.len() + 4);
+    push_str(&mut buf, name);
+    buf
+}
+
+pub fn decode_drop_table(data: &[u8]) -> Result<DropTableStmt, String> {
+    let mut cur = Cursor::new(data);
+    let name = cur.read_str()?;
+    Ok(DropTableStmt {
+        name,
+        if_exists: true,
+    })
+}
+
+pub fn encode_alter_table(table: &str, col: &ColumnDef) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    push_str(&mut buf, table);
+    push_col_def(&mut buf, col);
+    buf
+}
+
+pub fn decode_alter_table(data: &[u8]) -> Result<AlterTableStmt, String> {
+    let mut cur = Cursor::new(data);
+    let table = cur.read_str()?;
+    let column = cur.read_col_def()?;
+    Ok(AlterTableStmt { table, column })
+}
+
+pub fn encode_create_index(name: &str, table: &str, col: &str, unique: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(48);
+    push_str(&mut buf, name);
+    push_str(&mut buf, table);
+    push_str(&mut buf, col);
+    buf.push(if unique { 1 } else { 0 });
+    buf
+}
+
+pub fn decode_create_index(data: &[u8]) -> Result<CreateIndexStmt, String> {
+    let mut cur = Cursor::new(data);
+    let name = cur.read_str()?;
+    let table = cur.read_str()?;
+    let column = cur.read_str()?;
+    let unique = cur.read_u8()? != 0;
+    Ok(CreateIndexStmt {
+        name,
+        table,
+        column,
+        unique,
+        if_not_exists: true,
+    })
+}
+
+pub fn encode_drop_index(name: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(name.len() + 4);
+    push_str(&mut buf, name);
+    buf
+}
+
+pub fn decode_drop_index(data: &[u8]) -> Result<DropIndexStmt, String> {
+    let mut cur = Cursor::new(data);
+    let name = cur.read_str()?;
+    Ok(DropIndexStmt {
+        name,
+        if_exists: true,
+    })
+}
+
+pub fn encode_insert(table_name: &str, pk: i64, row: &[Value]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    push_str(&mut buf, table_name);
+    push_i64(&mut buf, pk);
+    push_row(&mut buf, row);
+    buf
+}
+
+pub fn decode_insert(data: &[u8]) -> Result<(String, i64, Row), String> {
+    let mut cur = Cursor::new(data);
+    let table = cur.read_str()?;
+    let pk = cur.read_i64()?;
+    let row = cur.read_row()?;
+    Ok((table, pk, row))
+}
+
+pub fn encode_update(table_name: &str, pk: i64, row: &[Value]) -> Vec<u8> {
+    encode_insert(table_name, pk, row)
+}
+
+pub fn decode_update(data: &[u8]) -> Result<(String, i64, Row), String> {
+    decode_insert(data)
+}
+
+pub fn encode_delete(table_name: &str, pk: i64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(table_name.len() + 12);
+    push_str(&mut buf, table_name);
+    push_i64(&mut buf, pk);
+    buf
+}
+
+pub fn decode_delete(data: &[u8]) -> Result<(String, i64), String> {
+    let mut cur = Cursor::new(data);
+    let table = cur.read_str()?;
+    let pk = cur.read_i64()?;
+    Ok((table, pk))
+}
+
+/// Replays committed WAL transactions into the database.
+/// Uncommitted trailing records (not terminated by a Commit frame) are cleanly discarded.
+pub fn replay_wal_records(db: &mut Database, records: &[WalRecord]) -> Result<usize, String> {
+    let mut applied: usize = 0;
+    let mut pending: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < records.len() {
+        match records[i].kind {
+            WalRecordKind::Commit => {
+                let mut k = 0;
+                while k < pending.len() {
+                    apply_single_record(db, &records[pending[k]])?;
+                    applied += 1;
+                    k += 1;
+                }
+                pending.clear();
+            }
+            WalRecordKind::Checkpoint => {
+                pending.clear();
+            }
+            _ => {
+                pending.push(i);
+            }
+        }
+        i += 1;
+    }
+    Ok(applied)
+}
+
+fn apply_single_record(db: &mut Database, rec: &WalRecord) -> Result<(), String> {
+    match rec.kind {
+        WalRecordKind::CreateTable => {
+            let stmt = decode_create_table(&rec.payload)?;
+            db.apply_wal_create_table(&stmt)
+        }
+        WalRecordKind::DropTable => {
+            let stmt = decode_drop_table(&rec.payload)?;
+            db.apply_wal_drop_table(&stmt)
+        }
+        WalRecordKind::AlterTable => {
+            let stmt = decode_alter_table(&rec.payload)?;
+            db.apply_wal_alter_table(&stmt)
+        }
+        WalRecordKind::CreateIndex => {
+            let stmt = decode_create_index(&rec.payload)?;
+            db.apply_wal_create_index(&stmt)
+        }
+        WalRecordKind::DropIndex => {
+            let stmt = decode_drop_index(&rec.payload)?;
+            db.apply_wal_drop_index(&stmt)
+        }
+        WalRecordKind::Insert => {
+            let (table, pk, row) = decode_insert(&rec.payload)?;
+            db.apply_wal_insert(&table, pk, &row)
+        }
+        WalRecordKind::Update => {
+            let (table, pk, row) = decode_update(&rec.payload)?;
+            db.apply_wal_update(&table, pk, &row)
+        }
+        WalRecordKind::Delete => {
+            let (table, pk) = decode_delete(&rec.payload)?;
+            db.apply_wal_delete(&table, pk)
+        }
+        WalRecordKind::Commit | WalRecordKind::Checkpoint => Ok(()),
+    }
+}
+
+/// Compacts the WAL into a clean committed snapshot of all current live tables, indexes, and rows.
+pub fn checkpoint_database(db: &mut Database) -> Result<(), String> {
+    if db.wal.mode == DurabilityMode::Memory {
+        return Ok(());
+    }
+    db.wal
+        .checkpoint_truncate()
+        .map_err(|e| format!("wal checkpoint truncate failed: {:?}", e))?;
+
+    let mut t = 0;
+    while t < db.tables.len() {
+        if let Some(ref table) = db.tables[t] {
+            let ct = encode_create_table(&table.schema.name, &table.schema.columns);
+            db.wal
+                .append(WalRecordKind::CreateTable, &ct)
+                .map_err(|e| format!("wal checkpoint create table failed: {:?}", e))?;
+
+            let mut ix = 0;
+            while ix < table.indexes.len() {
+                let idx = &table.indexes[ix];
+                let col_name = &table.schema.columns[idx.col_idx].name;
+                let ci = encode_create_index(&idx.name, &table.schema.name, col_name, idx.unique);
+                db.wal
+                    .append(WalRecordKind::CreateIndex, &ci)
+                    .map_err(|e| format!("wal checkpoint create index failed: {:?}", e))?;
+                ix += 1;
+            }
+
+            let n = table.store.alive.len();
+            let mut s = 0;
+            while s < n {
+                if table.store.alive[s] != 0 {
+                    let pk = table.store.slot_pk[s];
+                    let row = table.read_full_row(s);
+                    let ins = encode_insert(&table.schema.name, pk, &row);
+                    db.wal
+                        .append(WalRecordKind::Insert, &ins)
+                        .map_err(|e| format!("wal checkpoint insert failed: {:?}", e))?;
+                }
+                s += 1;
+            }
+        }
+        t += 1;
+    }
+
+    db.wal
+        .commit()
+        .map_err(|e| format!("wal checkpoint commit failed: {:?}", e))?;
+    db.wal
+        .flush_buffer(true)
+        .map_err(|e| format!("wal checkpoint sync failed: {:?}", e))?;
+    Ok(())
+}
