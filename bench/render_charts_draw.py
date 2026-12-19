@@ -1,4 +1,5 @@
-# Rasterizer for bench/render_charts.mjs (called by it; not meant to be run directly): draws the three 1600x900 cards with Pillow.
+# Rasterizer for bench/render_charts.mjs (called by it; not meant to be run directly): draws the three 1600x900
+# light-theme cards with Pillow.
 # Reads a JSON spec on stdin: {"out": dir, "placeholder": bool, "sqlite_version": str, "cards": {...}}
 import json, sys, os
 import numpy as np
@@ -10,19 +11,17 @@ PH = SPEC["placeholder"]
 SQV = SPEC.get("sqlite_version", "3.55.0")
 S = 2  # supersampling factor
 W, H = 1600, 900
+M = 68  # outer margin
 
-INTER = "/usr/share/fonts/truetype/sand-box/google/Inter/Inter-VariableFont_opsz,wght.ttf"
-MONO = "/usr/share/fonts/truetype/sand-box/google/JetBrains Mono/JetBrainsMono-VariableFont_wght.ttf"
+SANS = "/usr/share/fonts/truetype/sand-box/google/Plus Jakarta Sans/PlusJakartaSans-VariableFont_wght.ttf"
+MONO = "/usr/share/fonts/truetype/sand-box/google/Geist Mono/GeistMono-VariableFont_wght.ttf"
 _fonts = {}
 
 def font(size, weight=500, mono=False):
     key = (size, weight, mono)
     if key not in _fonts:
-        f = ImageFont.truetype(MONO if mono else INTER, int(round(size * S)))
-        if mono:
-            f.set_variation_by_axes([weight])
-        else:
-            f.set_variation_by_axes([min(32, max(14, size)), weight])
+        f = ImageFont.truetype(MONO if mono else SANS, int(round(size * S)))
+        f.set_variation_by_axes([weight])
         _fonts[key] = f
     return _fonts[key]
 
@@ -31,10 +30,12 @@ def hexrgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 C = {
-    "text": "#f8fafc", "text2": "#e2e8f0", "muted": "#a9b7cb", "muted2": "#8b9bb3",
-    "cyan": "#67e8f9", "rt_a": "#10b981", "rt_b": "#22d3ee", "sq_a": "#6366f1", "sq_b": "#94a3b8",
-    "rt_val": "#a7f3d0", "sq_val": "#c7d2fe", "rt_who": "#5eead4", "sq_who": "#a5b4fc",
-    "amber": "#fbbf24", "amber2": "#f59e0b", "amber_hi": "#fcd34d",
+    "bg": "#F8F7F4",
+    "ink": "#0F172A", "slate": "#475569", "muted": "#64748B", "faint": "#94A3B8",
+    "border": "#E5E7EB", "line": "#EEF0F3",
+    "rt_a": "#4F46E5", "rt_b": "#7C3AED", "rt_val": "#3730A3",
+    "sq_a": "#CBD5E1", "sq_b": "#94A3B8", "sq_val": "#475569",
+    "track": "#F1F3F6",
 }
 
 class Canvas:
@@ -44,23 +45,15 @@ class Canvas:
     def background(self):
         yy, xx = np.mgrid[0:H * S, 0:W * S].astype(np.float32)
         x = xx / S; y = yy / S
-        t = (x / W * 0.45 + y / H * 0.55)[..., None]
-        a = np.array(hexrgb("#070b14"), np.float32); b = np.array(hexrgb("#0b1220"), np.float32); c = np.array(hexrgb("#070a12"), np.float32)
-        base = np.where(t < 0.55, a + (b - a) * (t / 0.55), b + (c - b) * ((t - 0.55) / 0.45))
-        def glow(cx, cy, rx, ry, color, strength):
-            d = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
-            m = np.clip(1 - np.sqrt(d), 0, 1) ** 1.6 * strength
+        base = np.zeros(x.shape + (3,), np.float32) + np.array(hexrgb(C["bg"]), np.float32)
+        def wash(cx, cy, rx, ry, color, strength):
+            d = np.sqrt(((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2)
+            m = np.clip(1 - d, 0, 1) ** 1.8 * strength
             return m[..., None] * (np.array(hexrgb(color), np.float32) - base)
-        base = base + glow(130, -90, 1100, 620, "#22d3ee", 0.13)
-        base = base + glow(1600, 0, 1000, 600, "#6366f1", 0.16)
-        base = base + glow(960, 1030, 900, 500, "#10b981", 0.10)
-        # faint grid, fading toward edges
-        gx = ((np.arange(W * S) % (40 * S)) < S).astype(np.float32)[None, :]
-        gy = ((np.arange(H * S) % (40 * S)) < S).astype(np.float32)[:, None]
-        grid = np.clip(gx + gy, 0, 1)
-        fade = np.clip(1 - np.sqrt(((x - 800) / 1000) ** 2 + ((y - 450) / 620) ** 2), 0, 1)
-        fade = np.clip((fade - 0.15) / 0.7, 0, 1)
-        base = base + (grid * fade * 0.045)[..., None] * (np.array(hexrgb("#94a3b8"), np.float32) - base)
+        base = base + wash(-60, -80, 900, 560, "#C7D2FE", 0.55)     # soft indigo, top-left
+        base = base + wash(1660, -60, 860, 540, "#FDE68A", 0.42)    # soft amber, top-right
+        base = base + wash(1500, 980, 820, 480, "#A7F3D0", 0.40)    # soft mint, bottom-right
+        base = base + wash(80, 960, 760, 440, "#BAE6FD", 0.35)      # soft sky, bottom-left
         return Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
 
     # ---- primitives (coordinates in 1600x900 space)
@@ -70,34 +63,42 @@ class Canvas:
         d.rounded_rectangle([v * S for v in box], radius=r * S, fill=fill, outline=outline, width=max(1, int(round(width * S))))
         self.img.alpha_composite(ov)
 
-    def gradient_rrect(self, box, r, c1, c2, alpha=255, vertical=False):
+    def gradient_rrect(self, box, r, c1, c2, vertical=False, diagonal=False):
         x0, y0, x1, y1 = [int(round(v * S)) for v in box]
         w, h = max(1, x1 - x0), max(1, y1 - y0)
         a = np.array(hexrgb(c1), np.float32); b = np.array(hexrgb(c2), np.float32)
-        if vertical:
-            t = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+        if diagonal:
+            tx = np.linspace(0, 1, w, dtype=np.float32)[None, :]
+            ty = np.linspace(0, 1, h, dtype=np.float32)[:, None]
+            t = ((tx + ty) / 2)[..., None]
             g = a + (b - a) * t
-            g = np.repeat(g, w, axis=1)
+        elif vertical:
+            t = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+            g = np.repeat(a + (b - a) * t, w, axis=1)
         else:
             t = np.linspace(0, 1, w, dtype=np.float32)[None, :, None]
-            g = a + (b - a) * t
-            g = np.repeat(g, h, axis=0)
+            g = np.repeat(a + (b - a) * t, h, axis=0)
         gi = Image.fromarray(g.astype(np.uint8), "RGB").convert("RGBA")
         mask = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=r * S, fill=alpha)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=r * S, fill=255)
         self.img.paste(gi, (x0, y0), mask)
 
-    def glow_rrect(self, box, r, color, blur=14, alpha=90):
+    def shadow(self, box, r, blur=24, alpha=22, dy=10, color="#0F172A"):
         x0, y0, x1, y1 = [int(round(v * S)) for v in box]
         pad = int(blur * 3 * S)
         layer = Image.new("RGBA", (x1 - x0 + 2 * pad, y1 - y0 + 2 * pad), (0, 0, 0, 0))
         ImageDraw.Draw(layer).rounded_rectangle([pad, pad, pad + x1 - x0, pad + y1 - y0], radius=r * S, fill=hexrgb(color) + (alpha,))
         layer = layer.filter(ImageFilter.GaussianBlur(blur * S / 2))
-        self.img.alpha_composite(layer, (x0 - pad, y0 - pad))
+        self.img.alpha_composite(layer, (x0 - pad, y0 - pad + int(dy * S)))
 
-    def line(self, x0, y0, x1, y1, color, width=1, alpha=255):
+    def card(self, box, r=24, fill="#FFFFFF"):
+        self.shadow(box, r, blur=30, alpha=16, dy=12)
+        self.shadow(box, r, blur=4, alpha=10, dy=1)
+        self.rrect(box, r, fill=hexrgb(fill) + (255,), outline=hexrgb(C["border"]) + (255,), width=1)
+
+    def line(self, x0, y0, x1, y1, color, width=1):
         ov = Image.new("RGBA", self.img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(ov).line([x0 * S, y0 * S, x1 * S, y1 * S], fill=hexrgb(color) + (alpha,), width=max(1, int(round(width * S))))
+        ImageDraw.Draw(ov).line([x0 * S, y0 * S, x1 * S, y1 * S], fill=hexrgb(color) + (255,), width=max(1, int(round(width * S))))
         self.img.alpha_composite(ov)
 
     def circle(self, cx, cy, r, color):
@@ -105,18 +106,17 @@ class Canvas:
         ImageDraw.Draw(ov).ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S], fill=hexrgb(color))
         self.img.alpha_composite(ov)
 
-    def text(self, xy, s, size, weight=500, color="#ffffff", anchor="la", mono=False, spacing=0):
+    def text(self, xy, s, size, weight=500, color="#0F172A", anchor="la", mono=False, spacing=0):
         d = ImageDraw.Draw(self.img)
         f = font(size, weight, mono)
         if spacing:
-            # manual letter spacing
             x, y = xy[0] * S, xy[1] * S
             total = self.width(s, size, weight, mono, spacing)
             if anchor[0] == "r": x -= total * S
             elif anchor[0] == "m": x -= total * S / 2
             for ch in s:
                 d.text((x, y), ch, font=f, fill=hexrgb(color), anchor="l" + anchor[1])
-                x += (f.getlength(ch) + spacing * S)
+                x += f.getlength(ch) + spacing * S
             return total
         d.text((xy[0] * S, xy[1] * S), s, font=f, fill=hexrgb(color), anchor=anchor)
         return self.width(s, size, weight, mono)
@@ -148,155 +148,135 @@ def pill_text(ratio):
     if ratio <= 0.995: return t + " slower"
     return "≈ equal"
 
-def pill_colors(ratio):
+def pill_style(ratio):
+    # fill, text, border
     if ratio is None or 0.995 < ratio < 1.005:
-        return ("#cbd5e1", "#94a3b8", 30, 90)
+        return ("#F1F5F9", "#475569", "#E2E8F0")
     if ratio >= 1.005:
-        return ("#6ee7b7", "#34d399", 36, 115)
-    return ("#fda4af", "#fb7185", 30, 115)
+        return ("#ECFDF5", "#047857", "#A7F3D0")
+    return ("#FFF1F2", "#BE123C", "#FECDD3")
 
 def pill_width(cv, ratio, size):
-    txt = pill_text(ratio)
-    w = cv.width(txt, size, 800) + size * 1.45
+    w = cv.width(pill_text(ratio), size, 700) + size * 1.5
     if PH and ratio is not None:
-        es = size * 0.6
-        w += cv.width("EXAMPLE", es, 800, spacing=es * 0.08) + es * 1.0 + size * 0.36
+        es = size * 0.62
+        w += cv.width("EXAMPLE", es, 700, spacing=es * 0.08) + es * 1.0 + size * 0.4
     return w
 
 def draw_pill(cv, right, cy, ratio, size):
-    """Draw a speedup pill whose right edge is at `right`, vertically centered at cy."""
     txt = pill_text(ratio)
-    fg, border, fa, ba = pill_colors(ratio)
+    fill, fg, border = pill_style(ratio)
     w = pill_width(cv, ratio, size)
-    h = size * 1.95
+    h = size * 1.9
     x0 = right - w
-    cv.rrect([x0, cy - h / 2, right, cy + h / 2], h / 2, fill=hexrgb(border) + (fa,), outline=hexrgb(border) + (ba,), width=1.5)
-    tx = x0 + size * 0.72
-    cv.text((tx, cy + size * 0.04), txt, size, 800, fg, anchor="lm")
+    cv.rrect([x0, cy - h / 2, right, cy + h / 2], h / 2, fill=hexrgb(fill) + (255,), outline=hexrgb(border) + (255,), width=1.25)
+    cv.text((x0 + size * 0.75, cy + size * 0.04), txt, size, 700, fg, anchor="lm")
     if PH and ratio is not None:
-        es = size * 0.6
-        ew = cv.width("EXAMPLE", es, 800, spacing=es * 0.08) + es * 1.0
-        ex1 = right - size * 0.5
+        es = size * 0.62
+        ew = cv.width("EXAMPLE", es, 700, spacing=es * 0.08) + es * 1.0
+        ex1 = right - size * 0.45
         ex0 = ex1 - ew
-        eh = es * 1.55
-        cv.rrect([ex0, cy - eh / 2, ex1, cy + eh / 2], es * 0.35, fill=hexrgb("#fbbf24") + (255,))
-        cv.text(((ex0 + ex1) / 2, cy + es * 0.03), "EXAMPLE", es, 800, "#1c1203", anchor="mm", spacing=es * 0.08)
+        eh = es * 1.6
+        cv.rrect([ex0, cy - eh / 2, ex1, cy + eh / 2], es * 0.4, fill=hexrgb("#FEF3C7") + (255,), outline=hexrgb("#FCD34D") + (255,), width=1)
+        cv.text(((ex0 + ex1) / 2, cy + es * 0.03), "EXAMPLE", es, 700, "#B45309", anchor="mm", spacing=es * 0.08)
     return w
 
 def badge(cv, right, top):
     if not PH:
-        return
+        return 0
     label = "PLACEHOLDER DATA · PREVIEW"
-    size = 24
-    tw = cv.width(label, size, 800, spacing=size * 0.08)
-    w = tw + 24 + 14 + 22 + 24
-    h = 56
+    size = 21
+    tw = cv.width(label, size, 800, spacing=size * 0.09)
+    h = 50
+    w = tw + 22 + 12 + 18 + 24
     x0 = right - w
-    cv.glow_rrect([x0, top, right, top + h], h / 2, "#f59e0b", blur=18, alpha=80)
-    cv.rrect([x0 - 3, top - 3, right + 3, top + h + 3], h / 2 + 3, outline=hexrgb("#fbbf24") + (64,), width=3)
-    cv.gradient_rrect([x0, top, right, top + h], h / 2, C["amber_hi"], C["amber2"])
-    cv.circle(x0 + 24 + 7, top + h / 2, 7, "#7c2d12")
-    cv.text((x0 + 24 + 14 + 22, top + h / 2 + 1), label, size, 800, "#1c1203", anchor="lm", spacing=size * 0.08)
+    cv.shadow([x0, top, right, top + h], h / 2, blur=14, alpha=18, dy=4, color="#B45309")
+    cv.rrect([x0, top, right, top + h], h / 2, fill=hexrgb("#FEF3C7") + (255,), outline=hexrgb("#FCD34D") + (255,), width=1.5)
+    cv.circle(x0 + 22 + 6, top + h / 2, 6, "#D97706")
+    cv.text((x0 + 22 + 12 + 18, top + h / 2 + 1), label, size, 800, "#B45309", anchor="lm", spacing=size * 0.09)
+    return w
 
 def kicker(cv, x, y):
-    cv.gradient_rrect([x, y, x + 30, y + 30], 9, "#34d399", "#22d3ee", vertical=True)
-    cv.text((x + 15, y + 16), "R", 18, 800, "#04121a", anchor="mm")
-    cv.text((x + 42, y + 16), "RATTLEDB BENCHMARKS", 19, 600, C["cyan"], anchor="lm", spacing=19 * 0.16)
+    cv.gradient_rrect([x, y, x + 32, y + 32], 10, C["rt_a"], C["rt_b"], diagonal=True)
+    cv.text((x + 16, y + 17), "R", 18, 800, "#FFFFFF", anchor="mm")
+    cv.text((x + 44, y + 17), "RATTLEDB", 18, 800, C["ink"], anchor="lm", spacing=18 * 0.14)
+    wx = x + 44 + cv.width("RATTLEDB", 18, 800, spacing=18 * 0.14)
+    cv.text((wx + 10, y + 17), "BENCHMARKS", 18, 600, C["muted"], anchor="lm", spacing=18 * 0.14)
 
 def legend(cv, right, cy):
     items = [("SQLite " + SQV, C["sq_a"], C["sq_b"]), ("RattleDB" + (" (example)" if PH else ""), C["rt_a"], C["rt_b"])]
     x = right
     for label, a, b in items:
-        tw = cv.width(label, 21, 600)
-        cv.text((x, cy), label, 21, 600, "#cbd5e1", anchor="rm")
+        tw = cv.width(label, 20, 600)
+        cv.text((x, cy), label, 20, 600, C["slate"], anchor="rm")
         x -= tw + 10
-        cv.gradient_rrect([x - 26, cy - 7, x, cy + 7], 5, a, b)
-        x -= 26 + 28
+        cv.gradient_rrect([x - 28, cy - 7, x, cy + 7], 7, a, b)
+        x -= 28 + 28
 
-def footer(cv, y=846):
-    cv.line(56, y, 1544, y, "#94a3b8", 1, 42)
-    left = f"SQLite {SQV} · gcc -O3 -march=native · Prepared statements · Median of 3 runs · ops/sec, higher is faster"
-    if PH:
-        cv.text((56, y + 17), left, 17, 500, C["muted2"], anchor="lm")
-        cv.text((56, y + 39), "PLACEHOLDER DATA: RattleDB figures are examples, not measurements — pending final compiler build & benchmark", 17, 700, C["amber"], anchor="lm")
-    else:
-        cv.text((56, y + 26), left, 17.5, 500, C["muted2"], anchor="lm")
-        cv.text((1544, y + 26), "Speedup = RattleDB ÷ SQLite ops/sec", 17.5, 500, C["muted2"], anchor="rm")
-
-def header_common(cv, title_parts, subtitle_parts):
-    kicker(cv, 56, 40)
-    x = 56
+def header(cv, title_parts, subtitle_parts):
+    kicker(cv, M, 44)
+    x = M
     for txt, col, wt in title_parts:
-        x += cv.text((x, 118), txt, 52, wt, col, anchor="ls")
-    x = 56
+        x += cv.text((x, 132), txt, 56, wt, col, anchor="ls")
+    x = M
     for txt, col, wt in subtitle_parts:
-        x += cv.text((x, 156), txt, 23, wt, col, anchor="ls")
-    badge(cv, 1544, 38)
-    legend(cv, 1544, 124 if PH else 118)
+        x += cv.text((x, 172), txt, 23, wt, col, anchor="ls")
+    badge(cv, W - M, 40)
+    legend(cv, W - M, 128 if PH else 124)
 
-def panel(cv, box, r=16, top="#1e293b", bot="#0f172a", a_top=140, a_bot=90, border=26):
-    cv.gradient_rrect(box, r, top, bot, vertical=True)
-    # tint down alpha by overlaying background? Use translucent overlay instead:
+def footer(cv):
+    y = 856
+    left = f"SQLite {SQV} · gcc -O3 -march=native · Prepared statements · Median of 3 runs · ops/sec, higher is faster"
+    cv.text((M, y), left, 17, 500, C["muted"], anchor="lm")
+    if PH:
+        cv.text((W - M, y), "PLACEHOLDER DATA: RattleDB figures are examples, not measurements", 17, 700, "#B45309", anchor="rm")
+    else:
+        cv.text((W - M, y), "Speedup = RattleDB ÷ SQLite ops/sec", 17, 500, C["muted"], anchor="rm")
 
-def translucent_panel(cv, box, r, c_top, c_bot, a_top, a_bot, border_alpha=26, border="#94a3b8"):
-    x0, y0, x1, y1 = [int(round(v * S)) for v in box]
-    w, h = x1 - x0, y1 - y0
-    a = np.array(hexrgb(c_top), np.float32); b = np.array(hexrgb(c_bot), np.float32)
-    t = np.linspace(0, 1, h, dtype=np.float32)[:, None]
-    rgb = a + (b - a) * t
-    al = (a_top + (a_bot - a_top) * t)
-    arr = np.concatenate([np.repeat(rgb, w, axis=0).reshape(h, w, 3), np.repeat(al, w, axis=0).reshape(h, w, 1)], axis=2)
-    gi = Image.fromarray(arr.astype(np.uint8), "RGBA")
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=r * S, fill=255)
-    gi.putalpha(Image.fromarray((np.asarray(gi.getchannel("A"), np.float32) * np.asarray(mask, np.float32) / 255).astype(np.uint8)))
-    cv.img.alpha_composite(gi, (x0, y0))
-    cv.rrect(box, r, outline=hexrgb(border) + (border_alpha,), width=1)
-
-def hbar(cv, x, y, w_total, frac, h, c1, c2, glow=False):
-    cv.rrect([x, y, x + w_total, y + h], h * 0.35, fill=hexrgb("#94a3b8") + (20,))
-    bw = max(h * 0.7, w_total * frac)
-    if glow:
-        cv.glow_rrect([x, y, x + bw, y + h], h * 0.35, "#22d3ee", blur=9, alpha=70)
-    cv.gradient_rrect([x, y, x + bw, y + h], h * 0.35, c1, c2)
+def hbar(cv, x, y, w_total, frac, h, c1, c2):
+    cv.rrect([x, y, x + w_total, y + h], h / 2, fill=hexrgb(C["track"]) + (255,))
+    if frac <= 0:
+        return
+    bw = max(h, w_total * frac)
+    cv.gradient_rrect([x, y, x + bw, y + h], h / 2, c1, c2)
 
 # ------------------------------------------------------------ card 1
 
 def card1(spec):
     cv = Canvas()
-    header_common(cv,
-        [("RattleDB", C["text"], 800), ("  vs  ", "#94a3b8", 600), ("SQLite " + SQV, "#c7d2fe", 800)],
-        [("Core SQL Throughput (WAL NORMAL)", C["muted"], 500), ("  ·  ", "#64748b", 500),
-         ("100K-row users table", C["text2"], 600), ("  ·  x86-64 Linux  ·  Higher is faster", C["muted"], 500)])
+    header(cv,
+        [("RattleDB", C["ink"], 800), ("  vs  ", C["faint"], 500), ("SQLite " + SQV, C["slate"], 800)],
+        [("Core SQL Throughput (WAL NORMAL)", C["slate"], 500), ("   ·   ", C["faint"], 500),
+         ("100K-row users table", C["ink"], 600), ("   ·   x86-64 Linux   ·   Higher is faster", C["slate"], 500)])
     rows = spec["rows"]
-    top, bottom = 186, 828
-    gap = 8
-    rh = (bottom - top - gap * (len(rows) - 1)) / len(rows)
-    pill_right = 1526
-    pill_size = 22
+    top, bottom = 206, 832
+    cv.card([M, top, W - M, bottom], 26)
+    n = len(rows)
+    rh = (bottom - top) / n
+    pill_size = 21
+    pill_right = W - M - 32
     pw = max(pill_width(cv, r["ratio"], pill_size) for r in rows)
-    sp_left = pill_right - pw
-    lab_x = 78
-    track_x = 436
-    val_w = 116
-    track_w = sp_left - 30 - val_w - 14 - track_x
-    val_right = track_x + track_w + 14 + val_w
+    val_right = pill_right - pw - 36
+    val_w = 112
+    track_x = 470
+    track_w = val_right - val_w - 18 - track_x
+    lab_x = M + 36
     for i, r in enumerate(rows):
-        y0 = top + i * (rh + gap)
-        y1 = y0 + rh
-        cy = (y0 + y1) / 2
-        translucent_panel(cv, [56, y0, 1544, y1], 16, "#1e293b", "#0f172a", 140, 90)
-        cv.text((lab_x, cy - 12), r["label"], 25, 700, "#f1f5f9", anchor="lm")
-        cv.text((lab_x, cy + 15), r["note"], 16.5, 500, "#8fa0b8", anchor="lm", mono=True)
+        y0 = top + i * rh
+        cy = y0 + rh / 2
+        if i:
+            cv.line(M + 28, y0, W - M - 28, y0, C["line"], 1)
+        cv.text((lab_x, cy - 13), r["label"], 25, 700, C["ink"], anchor="lm")
+        cv.text((lab_x, cy + 15), r["note"], 16, 500, C["muted"], anchor="lm", mono=True)
         mx = max(r["sqlite"] or 0, r["rattledb"] or 0) or 1
-        bh = 20
-        for j, (who, key, wc, vc, c1, c2) in enumerate([
-            ("RATTLEDB", "rattledb", C["rt_who"], C["rt_val"], C["rt_a"], C["rt_b"]),
-            ("SQLITE", "sqlite", C["sq_who"], C["sq_val"], C["sq_a"], C["sq_b"])]):
+        bh = 18
+        for j, (key, c1, c2, vc, wt) in enumerate([
+            ("rattledb", C["rt_a"], C["rt_b"], C["rt_val"], 700),
+            ("sqlite", C["sq_a"], C["sq_b"], C["sq_val"], 600)]):
             by = cy - bh - 3 + j * (bh + 6)
             v = r[key]
-            hbar(cv, track_x, by, track_w, (v or 0) / mx if v else 0, bh, c1, c2, glow=(j == 0))
-            cv.text((val_right, by + bh / 2 + 1), fmt_ops(v), 22, 700, vc, anchor="rm", mono=True)
+            hbar(cv, track_x, by, track_w, (v / mx) if v else 0, bh, c1, c2)
+            cv.text((val_right, by + bh / 2 + 1), fmt_ops(v), 21, wt, vc, anchor="rm", mono=True)
         draw_pill(cv, pill_right, cy, r["ratio"], pill_size)
     footer(cv)
     return cv.save("x-card-1-overview.png")
@@ -305,64 +285,69 @@ def card1(spec):
 
 def card2(spec):
     cv = Canvas()
-    header_common(cv,
-        [("Durability Modes", C["text"], 800)],
-        [("RattleDB vs SQLite " + SQV, "#c7d2fe", 600), ("   ·   ", "#64748b", 500), (":memory:", C["text2"], 600), (" vs ", C["muted"], 500), ("WAL NORMAL", C["text2"], 600),
-         (" vs ", C["muted"], 500), ("WAL FULL", C["text2"], 600),
-         ("   ·   100K-row users table   ·   x86-64 Linux   ·   Higher is faster", C["muted"], 500)])
+    header(cv,
+        [("Durability Modes", C["ink"], 800)],
+        [("RattleDB vs SQLite " + SQV, C["slate"], 600), ("   ·   ", C["faint"], 500), (":memory:", C["ink"], 600), (" vs ", C["slate"], 500),
+         ("WAL NORMAL", C["ink"], 600), (" vs ", C["slate"], 500), ("WAL FULL", C["ink"], 600),
+         ("   ·   100K-row users table   ·   Higher is faster", C["slate"], 500)])
     cols = spec["modes"]
-    top, bottom = 188, 828
-    gap = 22
-    cw = (1544 - 56 - gap * 2) / 3
-    ps = 17.5
+    top, bottom = 206, 832
+    gap = 24
+    cw = (W - 2 * M - gap * 2) / 3
+    ps = 16.5
+    accents = [("#0EA5E9", "#38BDF8"), (C["rt_a"], C["rt_b"]), ("#D97706", "#F59E0B")]
     for ci, col in enumerate(cols):
-        x0 = 56 + ci * (cw + gap)
+        x0 = M + ci * (cw + gap)
         x1 = x0 + cw
-        translucent_panel(cv, [x0, top, x1, bottom], 22, "#1e293b", "#0f172a", 140, 90, border_alpha=36)
-        cv.text((x0 + 22, top + 40), col["title"], 31, 800, C["text"], anchor="lm", mono=True)
-        cv.text((x1 - 22, top + 42), col["desc"], 16, 500, "#94a3b8", anchor="rm")
-        cv.line(x0 + 18, top + 74, x1 - 18, top + 74, "#94a3b8", 1, 36)
+        cv.card([x0, top, x1, bottom], 26)
+        # accent dot + mode title
+        cv.gradient_rrect([x0 + 30, top + 34, x0 + 42, top + 46], 6, *accents[ci])
+        cv.text((x0 + 54, top + 41), col["title"], 30, 800, C["ink"], anchor="lm", mono=True)
+        cv.text((x1 - 28, top + 42), col["desc"], 15.5, 500, C["muted"], anchor="rm")
+        cv.line(x0 + 28, top + 76, x1 - 28, top + 76, C["line"], 1)
         items = col["items"]
-        iy = top + 86
-        geo_h = 58
-        avail = bottom - 14 - geo_h - iy
-        ig = 10
-        ih = (avail - ig * (len(items) - 1)) / len(items)
+        geo_h = 64
+        iy = top + 76
+        avail = bottom - geo_h - iy
+        ih = avail / len(items)
         for k, it in enumerate(items):
-            wy0 = iy + k * (ih + ig)
-            cv.rrect([x0 + 14, wy0, x1 - 14, wy0 + ih], 14, fill=(2, 6, 23, 90), outline=hexrgb("#94a3b8") + (20,), width=1)
-            cv.text((x0 + 28, wy0 + 24), it["label"], 22, 700, "#f1f5f9", anchor="lm")
-            cv.text((x0 + 28, wy0 + 47), it["note"], 14, 500, "#8394ac", anchor="lm", mono=True)
-            draw_pill(cv, x1 - 26, wy0 + 31, it["ratio"], ps)
+            wy0 = iy + k * ih
+            if k:
+                cv.line(x0 + 28, wy0, x1 - 28, wy0, C["line"], 1)
+            cv.text((x0 + 30, wy0 + 28), it["label"], 22, 700, C["ink"], anchor="lm")
+            cv.text((x0 + 30, wy0 + 53), it["note"], 14, 500, C["muted"], anchor="lm", mono=True)
+            draw_pill(cv, x1 - 26, wy0 + 38, it["ratio"], ps)
             mx = max(it["sqlite"] or 0, it["rattledb"] or 0) or 1
-            bh = 15
-            bx = x0 + 28 + 12 + 10
+            bh = 13
             val_right = x1 - 28
-            tw = val_right - 104 - 12 - bx
-            for j, (key, c1, c2, vc) in enumerate([
-                ("rattledb", C["rt_a"], C["rt_b"], C["rt_val"]),
-                ("sqlite", C["sq_a"], C["sq_b"], C["sq_val"])]):
-                by = wy0 + 64 + j * (bh + 6)
-                cv.gradient_rrect([x0 + 28, by + 1.5, x0 + 40, by + bh - 1.5], 4, c1, c2)
+            bx = x0 + 30
+            tw = val_right - 96 - 14 - bx
+            for j, (key, c1, c2, vc, wt) in enumerate([
+                ("rattledb", C["rt_a"], C["rt_b"], C["rt_val"], 700),
+                ("sqlite", C["sq_a"], C["sq_b"], C["sq_val"], 600)]):
+                by = wy0 + 72 + j * (bh + 6)
                 v = it[key]
-                hbar(cv, bx, by, tw, (v or 0) / mx if v else 0, bh, c1, c2)
-                cv.text((val_right, by + bh / 2 + 1), fmt_ops(v), 19, 700, vc, anchor="rm", mono=True)
-        gy = bottom - 14 - geo_h
-        cv.line(x0 + 18, gy, x1 - 18, gy, "#94a3b8", 1, 36)
-        cv.text((x0 + 24, gy + 22), "Geomean speedup", 18, 600, C["muted"], anchor="lm")
-        cv.text((x0 + 24, gy + 43), "across these 4 workloads", 14, 500, "#7f90a8", anchor="lm")
-        draw_pill(cv, x1 - 26, gy + 32, col["geo"], ps)
+                hbar(cv, bx, by, tw, (v / mx) if v else 0, bh, c1, c2)
+                cv.text((val_right, by + bh / 2 + 1), fmt_ops(v), 18, wt, vc, anchor="rm", mono=True)
+        gy = bottom - geo_h
+        cv.rrect([x0 + 1, gy, x1 - 1, bottom - 1], 0, fill=None)
+        # tinted geomean strip
+        strip = [x0 + 14, gy + 4, x1 - 14, bottom - 14]
+        cv.rrect(strip, 16, fill=hexrgb("#F8FAFC") + (255,), outline=hexrgb(C["line"]) + (255,), width=1)
+        cv.text((x0 + 30, gy + 24), "Geomean speedup", 17, 700, C["slate"], anchor="lm")
+        cv.text((x0 + 30, gy + 44), "across these 4 workloads", 13.5, 500, C["muted"], anchor="lm")
+        draw_pill(cv, x1 - 26, gy + 34, col["geo"], ps)
     footer(cv)
     return cv.save("x-card-2-modes.png")
 
 # ------------------------------------------------------------ card 3
 
-def wrap(cv, text, size, weight, max_w, mono=False):
+def wrap(cv, text, size, weight, max_w):
     words = text.split(" ")
     lines, cur = [], ""
     for w in words:
         t = (cur + " " + w).strip()
-        if cv.width(t.replace("`", ""), size, weight, mono) <= max_w or not cur:
+        if cv.width(t.replace("`", ""), size, weight) <= max_w or not cur:
             cur = t
         else:
             lines.append(cur); cur = w
@@ -370,93 +355,97 @@ def wrap(cv, text, size, weight, max_w, mono=False):
     return lines
 
 def rich_line(cv, x, y, line, size, weight, color):
-    """Draw a line where `backtick` spans are rendered in mono code style. Returns end x."""
     parts = line.split("`")
     for i, p in enumerate(parts):
         if not p: continue
         if i % 2 == 1:
-            cs = size * 0.9
+            cs = size * 0.88
             w = cv.width(p, cs, 500, mono=True)
-            cv.rrect([x - 2, y - cs * 0.78, x + w + 8, y + cs * 0.42], 6, fill=hexrgb("#22d3ee") + (26,))
-            cv.text((x + 3, y), p, cs, 500, "#a5f3fc", anchor="ls", mono=True)
-            x += w + 10
+            cv.rrect([x - 1, y - cs * 0.82, x + w + 11, y + cs * 0.4], 6, fill=hexrgb("#EEF2FF") + (255,), outline=hexrgb("#E0E7FF") + (255,), width=1)
+            cv.text((x + 5, y), p, cs, 500, "#4338CA", anchor="ls", mono=True)
+            x += w + 14
         else:
             x += cv.text((x, y), p, size, weight, color, anchor="ls")
     return x
 
+PASTEL = [
+    ("#EEF2FF", "#4F46E5", "#C7D2FE"),  # indigo
+    ("#ECFDF5", "#059669", "#A7F3D0"),  # emerald
+    ("#FFFBEB", "#D97706", "#FDE68A"),  # amber
+    ("#F0F9FF", "#0284C7", "#BAE6FD"),  # sky
+    ("#F5F3FF", "#7C3AED", "#DDD6FE"),  # violet
+]
+
+def icon_badge(cv, x, y, size, idx, label):
+    fill, fg, border = PASTEL[idx]
+    cv.rrect([x, y, x + size, y + size], size * 0.3, fill=hexrgb(fill) + (255,), outline=hexrgb(border) + (255,), width=1.25)
+    cv.text((x + size / 2, y + size / 2 + 1), label, size * 0.4, 700, fg, anchor="mm", mono=True)
+
+def tag(cv, x, cy, t, idx=None):
+    tww = cv.width(t, 16, 600, mono=True) + 22
+    if idx is None:
+        fill, fg, border = "#F8FAFC", C["slate"], "#E2E8F0"
+    else:
+        fill, fg, border = PASTEL[idx]
+    cv.rrect([x, cy - 16, x + tww, cy + 16], 8, fill=hexrgb(fill) + (255,), outline=hexrgb(border) + (255,), width=1)
+    cv.text((x + tww / 2, cy + 1), t, 16, 600, fg, anchor="mm", mono=True)
+    return tww
+
 def card3(spec):
     cv = Canvas()
-    kicker(cv, 56, 40)
-    cv.text((56, 118), "Inside RattleDB", 52, 800, C["text"], anchor="ls")
-    x = 56
-    for txt, col, wt in [("Formally verified embedded SQL", C["muted"], 500), ("  ·  written in ", C["muted"], 500),
-                         ("Anthropic’s Rattle", C["text2"], 600), ("  ·  compared against ", C["muted"], 500),
-                         ("SQLite " + SQV, C["text2"], 600)]:
-        x += cv.text((x, 156), txt, 23, wt, col, anchor="ls")
+    kicker(cv, M, 44)
+    cv.text((M, 132), "Inside RattleDB", 56, 800, C["ink"], anchor="ls")
+    x = M
+    for txt, col, wt in [("Formally verified embedded SQL", C["slate"], 500), ("   ·   written in ", C["slate"], 500),
+                         ("Anthropic’s Rattle", C["ink"], 600), ("   ·   compared against ", C["slate"], 500),
+                         ("SQLite " + SQV, C["ink"], 600)]:
+        x += cv.text((x, 172), txt, 23, wt, col, anchor="ls")
     feats = spec["features"]
-    top = 190
+    top = 206
     gap = 20
-    fw = (1544 - 56 - gap) / 2
-    fh = 200
+    fw = (W - 2 * M - gap) / 2
+    fh = 212
     for i, f in enumerate(feats[:4]):
-        cx0 = 56 + (i % 2) * (fw + gap)
-        cy0 = top + (i // 2) * (fh + gap)
-        translucent_panel(cv, [cx0, cy0, cx0 + fw, cy0 + fh], 22, "#1e293b", "#0f172a", 158, 97, border_alpha=36)
-        draw_feature(cv, f, cx0, cy0, fw, i)
+        x0 = M + (i % 2) * (fw + gap)
+        y0 = top + (i // 2) * (fh + gap)
+        cv.card([x0, y0, x0 + fw, y0 + fh], 24)
+        icon_badge(cv, x0 + 32, y0 + 32, 60, i, f["n"])
+        tx = x0 + 116
+        maxw = fw - 116 - 32
+        cv.text((tx, y0 + 62), f["title"], 30, 800, C["ink"], anchor="lm")
+        for k, ln in enumerate(wrap(cv, f["desc"], 20.5, 500, maxw)):
+            rich_line(cv, tx, y0 + 106 + k * 29, ln, 20.5, 500, C["slate"])
+        xx = tx
+        for t in f["tags"]:
+            xx += tag(cv, xx, y0 + fh - 34, t, i) + 10
     wy0 = top + 2 * (fh + gap)
-    wy1 = 812
-    translucent_panel(cv, [56, wy0, 1544, wy1], 22, "#10b981", "#6366f1", 42, 36, border_alpha=90, border="#34d399")
-    draw_feature(cv, feats[4], 56, wy0, 1544 - 56, 4, height=wy1 - wy0)
+    wy1 = 828
+    f = feats[4]
+    cv.card([M, wy0, W - M, wy1], 24)
+    hgt = wy1 - wy0
+    icon_badge(cv, M + 32, wy0 + hgt / 2 - 30, 60, 4, f["n"])
+    tx = M + 116
+    cv.text((tx, wy0 + hgt / 2 - 24), f["title"], 30, 800, C["ink"], anchor="lm")
+    for k, ln in enumerate(wrap(cv, f["desc"], 20.5, 500, W - 2 * M - 116 - 32 - 380)):
+        rich_line(cv, tx, wy0 + hgt / 2 + 12 + k * 29, ln, 20.5, 500, C["slate"])
+    tags = f["tags"]
+    tw = [cv.width(t, 16, 600, mono=True) + 22 for t in tags]
+    xx = W - M - 32 - sum(tw) - 10 * (len(tags) - 1)
+    for t in tags:
+        xx += tag(cv, xx, wy0 + hgt / 2, t, 4) + 10
     # bottom strip
-    y = 850
-    cv.line(56, y, 1544, y, "#94a3b8", 1, 42)
+    y = 862
     parts = ["Open source", "Built for x86-64 Linux", "rattle-lang"]
-    widths = [cv.width(p, 22, 700) for p in parts]
-    total = sum(widths) + (len(parts) - 1) * 72
-    x = 800 - total / 2
+    widths = [cv.width(p, 20, 600) for p in parts]
+    total = sum(widths) + (len(parts) - 1) * 64
+    x = W / 2 - total / 2
     for i, p in enumerate(parts):
-        cv.text((x, y + 27), p, 22, 700, "#cbd5e1", anchor="lm", spacing=0.9)
+        cv.text((x, y), p, 20, 600, C["slate"], anchor="lm", spacing=0.4)
         x += widths[i]
         if i < len(parts) - 1:
-            cv.circle(x + 36, y + 27, 4, "#22d3ee")
-            x += 72
+            cv.circle(x + 32, y, 3.5, C["rt_a"])
+            x += 64
     return cv.save("x-card-3-stack.png")
-
-def draw_feature(cv, f, x0, y0, w, idx, height=200):
-    wide = idx == 4
-    ny = y0 + (height / 2 - 31 if wide else 24)
-    if idx in (1, 3):
-        cv.gradient_rrect([x0 + 26, ny, x0 + 88, ny + 62], 16, "#818cf8", "#c7d2fe", vertical=True)
-    else:
-        cv.gradient_rrect([x0 + 26, ny, x0 + 88, ny + 62], 16, "#34d399", "#22d3ee", vertical=True)
-    cv.text((x0 + 57, ny + 32), f["n"], 26, 700, "#04121a", anchor="mm", mono=True)
-    tx = x0 + 110
-    maxw = w - 110 - 26
-    if wide:
-        cv.text((tx, y0 + height / 2 - 22), f["title"], 31, 800, C["text"], anchor="lm")
-        lines = wrap(cv, f["desc"], 21, 500, maxw - 330)
-        for k, ln in enumerate(lines):
-            rich_line(cv, tx, y0 + height / 2 + 14 + k * 30, ln, 21, 500, "#b6c3d6")
-        # tags on the right
-        tags = f["tags"]
-        tw = [cv.width(t, 16, 600, mono=True) + 22 for t in tags]
-        xx = x0 + w - 28 - sum(tw) - 10 * (len(tags) - 1)
-        for t, tww in zip(tags, tw):
-            cv.rrect([xx, y0 + height / 2 - 17, xx + tww, y0 + height / 2 + 17], 8, fill=(2, 6, 23, 90), outline=hexrgb("#94a3b8") + (72,), width=1)
-            cv.text((xx + tww / 2, y0 + height / 2 + 1), t, 16, 600, "#cbd5e1", anchor="mm", mono=True)
-            xx += tww + 10
-        return
-    cv.text((tx, y0 + 40), f["title"], 31, 800, C["text"], anchor="lm")
-    lines = wrap(cv, f["desc"], 21, 500, maxw)
-    for k, ln in enumerate(lines):
-        rich_line(cv, tx, y0 + 84 + k * 30, ln, 21, 500, "#b6c3d6")
-    xx = tx
-    ty = y0 + height - 36
-    for t in f["tags"]:
-        tww = cv.width(t, 16, 600, mono=True) + 22
-        cv.rrect([xx, ty - 16, xx + tww, ty + 16], 8, fill=(2, 6, 23, 90), outline=hexrgb("#94a3b8") + (72,), width=1)
-        cv.text((xx + tww / 2, ty + 1), t, 16, 600, "#cbd5e1", anchor="mm", mono=True)
-        xx += tww + 10
 
 os.makedirs(OUT, exist_ok=True)
 written = [card1(SPEC["cards"]["card1"]), card2(SPEC["cards"]["card2"]), card3(SPEC["cards"]["card3"])]
