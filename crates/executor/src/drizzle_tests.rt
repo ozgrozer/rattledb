@@ -1,0 +1,227 @@
+// Unit tests for Drizzle / SQLite SQL extensions in RattleDB.
+
+use crate::catalog::{QueryResult, Value};
+use crate::engine::Database;
+
+fn check(cond: bool, msg: &str) -> Result<(), String> {
+    if cond {
+        Ok(())
+    } else {
+        Err(format!("drizzle test failed: {}", msg))
+    }
+}
+
+pub fn run_drizzle_tests() -> Result<usize, String> {
+    let mut passed: usize = 0;
+    test_quoted_identifiers_and_params()?;
+    passed += 1;
+    test_autoincrement_and_defaults()?;
+    passed += 1;
+    test_returning_insert_update_delete()?;
+    passed += 1;
+    test_on_conflict_upsert_and_do_nothing()?;
+    passed += 1;
+    test_savepoints_nested()?;
+    passed += 1;
+    test_pragma_table_info_and_sqlite_master()?;
+    passed += 1;
+    Ok(passed)
+}
+
+fn test_quoted_identifiers_and_params() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL, `email` TEXT UNIQUE)")?;
+
+    db.execute_with_params(
+        "INSERT INTO \"users\" (\"name\", `email`) VALUES (?, ?)",
+        &[Value::Text("Ada".to_string()), Value::Text("ada@example.com".to_string())],
+    )?;
+    db.execute_with_params(
+        "INSERT INTO \"users\" (\"name\", \"email\") VALUES ($1, $2)",
+        &[Value::Text("Grace".to_string()), Value::Text("grace@example.com".to_string())],
+    )?;
+    db.execute_with_params(
+        "INSERT INTO \"users\" (\"name\", \"email\") VALUES ($2, $1)",
+        &[Value::Text("linus@example.com".to_string()), Value::Text("Linus".to_string())],
+    )?;
+
+    // LIMIT ? OFFSET ? with positional params
+    match db.execute_with_params(
+        "SELECT \"id\", \"name\" FROM \"users\" ORDER BY \"id\" ASC LIMIT ? OFFSET ?",
+        &[Value::Integer(2), Value::Integer(1)],
+    )? {
+        QueryResult::Rows { columns, rows } => {
+            check(columns == vec!["id".to_string(), "name".to_string()], "quoted select columns")?;
+            check(rows.len() == 2, "limit 2 offset 1 row count")?;
+            check(rows[0][1] == Value::Text("Grace".to_string()), "first offset row Grace")?;
+            check(rows[1][1] == Value::Text("Linus".to_string()), "second offset row Linus")?;
+        }
+        _ => return Err("expected rows for quoted select".to_string()),
+    }
+    Ok(())
+}
+
+fn test_autoincrement_and_defaults() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec(
+        "CREATE TABLE \"items\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"title\" TEXT DEFAULT '', \"qty\" INTEGER DEFAULT 0, \"note\" TEXT DEFAULT NULL, \"created_at\" TEXT DEFAULT CURRENT_TIMESTAMP)",
+    )?;
+
+    db.exec("INSERT INTO \"items\" (\"id\", \"title\") VALUES (NULL, 'book')")?;
+    check(db.last_insert_rowid == 1, "first auto rowid == 1")?;
+
+    db.exec("INSERT INTO \"items\" (\"title\") VALUES ('pen')")?;
+    check(db.last_insert_rowid == 2, "second auto rowid == 2")?;
+
+    // Delete row 2 and verify AUTOINCREMENT stays monotonic (next is 3, not 2)
+    db.exec("DELETE FROM \"items\" WHERE \"id\" = 2")?;
+    db.exec("INSERT INTO \"items\" (\"id\", \"title\", \"qty\") VALUES (DEFAULT, DEFAULT, DEFAULT)")?;
+    check(db.last_insert_rowid == 3, "monotonic auto rowid == 3 after delete")?;
+
+    match db.exec("SELECT \"id\", \"title\", \"qty\", \"note\", \"created_at\" FROM \"items\" WHERE \"id\" = 3")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1, "default row found")?;
+            check(rows[0][0] == Value::Integer(3), "id 3")?;
+            check(rows[0][1] == Value::Text(String::new()), "default empty string")?;
+            check(rows[0][2] == Value::Integer(0), "default 0")?;
+            check(rows[0][3] == Value::Null, "default NULL")?;
+            match &rows[0][4] {
+                Value::Text(ts) => check(ts.len() == 19, "CURRENT_TIMESTAMP format YYYY-MM-DD HH:MM:SS")?,
+                _ => return Err("expected text CURRENT_TIMESTAMP".to_string()),
+            }
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+    Ok(())
+}
+
+fn test_returning_insert_update_delete() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE \"tasks\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"title\" TEXT NOT NULL, \"done\" INTEGER DEFAULT 0)")?;
+
+    // Multi-row INSERT ... RETURNING *
+    match db.execute_with_params(
+        "INSERT INTO \"tasks\" (\"title\") VALUES (?), (?) RETURNING *",
+        &[Value::Text("a".to_string()), Value::Text("b".to_string())],
+    )? {
+        QueryResult::Rows { columns, rows } => {
+            check(columns.len() == 3, "returning * has 3 columns")?;
+            check(rows.len() == 2, "multi-row insert returned 2 rows")?;
+            check(rows[0][0] == Value::Integer(1) && rows[0][1] == Value::Text("a".to_string()), "row 1")?;
+            check(rows[1][0] == Value::Integer(2) && rows[1][1] == Value::Text("b".to_string()), "row 2")?;
+        }
+        _ => return Err("expected returning rows on insert".to_string()),
+    }
+
+    // UPDATE ... RETURNING col1, col2
+    match db.execute_with_params(
+        "UPDATE \"tasks\" SET \"done\" = ? WHERE \"id\" = ? RETURNING \"id\", \"done\"",
+        &[Value::Integer(1), Value::Integer(1)],
+    )? {
+        QueryResult::Rows { columns, rows } => {
+            check(columns == vec!["id".to_string(), "done".to_string()], "update returning cols")?;
+            check(rows.len() == 1 && rows[0][1] == Value::Integer(1), "updated row returned")?;
+        }
+        _ => return Err("expected returning rows on update".to_string()),
+    }
+
+    // DELETE ... RETURNING *
+    match db.exec("DELETE FROM \"tasks\" WHERE \"id\" = 2 RETURNING \"id\", \"title\"")? {
+        QueryResult::Rows { columns, rows } => {
+            check(columns == vec!["id".to_string(), "title".to_string()], "delete returning cols")?;
+            check(rows.len() == 1 && rows[0][1] == Value::Text("b".to_string()), "deleted row returned")?;
+        }
+        _ => return Err("expected returning rows on delete".to_string()),
+    }
+    Ok(())
+}
+
+fn test_on_conflict_upsert_and_do_nothing() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE \"kv\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"k\" TEXT UNIQUE NOT NULL, \"v\" INTEGER NOT NULL)")?;
+
+    db.exec("INSERT INTO \"kv\" (\"k\", \"v\") VALUES ('alpha', 10)")?;
+
+    // ON CONFLICT DO NOTHING on unique column
+    let r = db.exec("INSERT INTO \"kv\" (\"k\", \"v\") VALUES ('alpha', 99) ON CONFLICT (\"k\") DO NOTHING")?;
+    check(r == QueryResult::Affected(0), "do nothing affects 0 rows")?;
+
+    // ON CONFLICT DO UPDATE with excluded.v and RETURNING
+    match db.exec(
+        "INSERT INTO \"kv\" (\"k\", \"v\") VALUES ('alpha', 25) ON CONFLICT (\"k\") DO UPDATE SET \"v\" = \"v\" + excluded.\"v\" RETURNING \"k\", \"v\"",
+    )? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1, "upsert returned 1 row")?;
+            check(rows[0][0] == Value::Text("alpha".to_string()), "upserted key")?;
+            check(rows[0][1] == Value::Integer(35), "10 + excluded.v(25) == 35")?;
+        }
+        _ => return Err("expected returning rows on upsert".to_string()),
+    }
+    Ok(())
+}
+
+fn test_savepoints_nested() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE \"log\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"msg\" TEXT)")?;
+
+    db.exec("BEGIN")?;
+    db.exec("INSERT INTO \"log\" (\"msg\") VALUES ('outer')")?;
+    db.exec("SAVEPOINT sp1")?;
+    db.exec("INSERT INTO \"log\" (\"msg\") VALUES ('in_sp1')")?;
+    db.exec("SAVEPOINT sp2")?;
+    db.exec("INSERT INTO \"log\" (\"msg\") VALUES ('in_sp2')")?;
+    db.exec("ROLLBACK TO SAVEPOINT sp2")?;
+    db.exec("RELEASE SAVEPOINT sp2")?;
+    db.exec("RELEASE SAVEPOINT sp1")?;
+    db.exec("COMMIT")?;
+
+    match db.exec("SELECT \"msg\" FROM \"log\" ORDER BY \"id\" ASC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2, "outer and in_sp1 survive, in_sp2 rolled back")?;
+            check(rows[0][0] == Value::Text("outer".to_string()), "row 0 outer")?;
+            check(rows[1][0] == Value::Text("in_sp1".to_string()), "row 1 in_sp1")?;
+        }
+        _ => return Err("expected rows after savepoint commit".to_string()),
+    }
+    Ok(())
+}
+
+fn test_pragma_table_info_and_sqlite_master() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE \"notes\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"body\" TEXT NOT NULL DEFAULT '')")?;
+    db.exec("CREATE INDEX \"idx_notes_body\" ON \"notes\" (\"body\")")?;
+
+    match db.exec("PRAGMA table_info(\"notes\")")? {
+        QueryResult::Rows { columns, rows } => {
+            check(columns.len() == 6 && columns[1] == "name", "table_info 6 cols")?;
+            check(rows.len() == 2, "notes has 2 columns")?;
+            check(rows[0][1] == Value::Text("id".to_string()) && rows[0][5] == Value::Integer(1), "id is pk")?;
+            check(rows[1][1] == Value::Text("body".to_string()) && rows[1][3] == Value::Integer(1), "body is not null")?;
+        }
+        _ => return Err("expected rows for PRAGMA table_info".to_string()),
+    }
+
+    match db.exec("SELECT type, name, tbl_name FROM sqlite_master WHERE type = 'table'")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][1] == Value::Text("notes".to_string()), "sqlite_master lists notes table")?;
+        }
+        _ => return Err("expected rows for sqlite_master table query".to_string()),
+    }
+
+    match db.exec("SELECT name FROM sqlite_master WHERE type = 'index'")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Text("idx_notes_body".to_string()), "sqlite_master lists index")?;
+        }
+        _ => return Err("expected rows for sqlite_master index query".to_string()),
+    }
+
+    // ALTER TABLE RENAME TO
+    db.exec("ALTER TABLE \"notes\" RENAME TO \"memos\"")?;
+    match db.exec("SELECT name FROM sqlite_master WHERE type = 'table'")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Text("memos".to_string()), "renamed table visible in sqlite_master")?;
+        }
+        _ => return Err("expected renamed table".to_string()),
+    }
+    Ok(())
+}

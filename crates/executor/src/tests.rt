@@ -57,6 +57,8 @@ pub fn run_all_tests() -> Result<usize, String> {
     test_wal_crash_recovery_and_checkpoint()?;
     passed += 1;
 
+    passed += crate::drizzle_tests::run_drizzle_tests()?;
+
     Ok(passed)
 }
 
