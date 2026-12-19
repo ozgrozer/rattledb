@@ -1,13 +1,15 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-// executor: schema catalog, planner, evaluator, joins, grouping, specialized engine, and tests.
+// executor: schema catalog, planner, evaluator, joins, grouping, Drizzle SQL extensions, specialized engine, and tests.
 
 pub mod agg;
 pub mod catalog;
+pub mod drizzle_exec;
 pub mod engine;
 pub mod eval;
 pub mod join;
+pub mod meta;
 pub mod plan;
 pub mod tests;
 pub mod wal_codec;

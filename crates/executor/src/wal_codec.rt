@@ -1,7 +1,7 @@
 // Binary WAL record codec, crash-recovery replay, and checkpointing.
 
 use sql_parser::{
-    AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, DataType, DropIndexStmt,
+    AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, DataType, DefaultExpr, DropIndexStmt,
     DropTableStmt,
 };
 use storage::{
@@ -51,7 +51,25 @@ fn push_col_def(buf: &mut Vec<u8>, col: &ColumnDef) {
     if col.not_null {
         flags |= 2;
     }
+    if col.autoincrement {
+        flags |= 4;
+    }
+    if col.unique {
+        flags |= 8;
+    }
+    if col.default_val.is_some() {
+        flags |= 16;
+    }
     buf.push(flags);
+    if let Some(ref d) = col.default_val {
+        match d {
+            DefaultExpr::Null => buf.push(0),
+            DefaultExpr::Integer(v) => { buf.push(1); push_i64(buf, *v); }
+            DefaultExpr::Real(f) => { buf.push(2); push_u64(buf, f.to_bits()); }
+            DefaultExpr::Text(s) => { buf.push(3); push_str(buf, s); }
+            DefaultExpr::CurrentTimestamp => buf.push(4),
+        }
+    }
 }
 
 fn push_value(buf: &mut Vec<u8>, val: &Value) {
@@ -155,11 +173,27 @@ impl<'a> Cursor<'a> {
             _ => return Err("invalid column data type in WAL record".to_string()),
         };
         let flags = self.read_u8()?;
+        let default_val = if (flags & 16) != 0 {
+            let tag = self.read_u8()?;
+            Some(match tag {
+                0 => DefaultExpr::Null,
+                1 => DefaultExpr::Integer(self.read_i64()?),
+                2 => DefaultExpr::Real(f64::from_bits(self.read_u64()?)),
+                3 => DefaultExpr::Text(self.read_str()?),
+                4 => DefaultExpr::CurrentTimestamp,
+                _ => return Err("invalid default tag in WAL record".to_string()),
+            })
+        } else {
+            None
+        };
         Ok(ColumnDef {
             name,
             data_type: dt,
             primary_key: (flags & 1) != 0,
             not_null: (flags & 2) != 0,
+            autoincrement: (flags & 4) != 0,
+            unique: (flags & 8) != 0,
+            default_val,
         })
     }
 

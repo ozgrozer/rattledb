@@ -8,6 +8,8 @@ use crate::eval::{
     eval_bool_expr, eval_const_or_param_i64, eval_int_cmp, eval_static_expr, eval_value_expr, exec_drain_select_plan,
     exec_select_plan, is_select_plan,
 };
+use crate::drizzle_exec;
+use crate::meta;
 use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement, explain_plan};
 use crate::wal_codec;
 
@@ -18,9 +20,12 @@ pub struct Database {
     pub pager: Pager,
     pub wal: Wal,
     pub in_txn: bool,
-    undo_log: Vec<UndoEntry>,
+    pub(crate) implicit_txn: bool,
+    pub(crate) undo_log: Vec<UndoEntry>,
+    pub(crate) savepoints: Vec<(String, usize)>,
     pub last_changes: usize,
-    replaying: bool,
+    pub last_insert_rowid: i64,
+    pub(crate) replaying: bool,
 }
 
 impl Database {
@@ -32,8 +37,11 @@ impl Database {
             pager: Pager::open_memory(1024),
             wal: Wal::open_memory(),
             in_txn: false,
+            implicit_txn: false,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
             last_changes: 0,
+            last_insert_rowid: 0,
             replaying: false,
         }
     }
@@ -53,8 +61,11 @@ impl Database {
             pager,
             wal,
             in_txn: false,
+            implicit_txn: false,
             undo_log: Vec::new(),
+            savepoints: Vec::new(),
             last_changes: 0,
+            last_insert_rowid: 0,
             replaying: false,
         };
         if !records.is_empty() {
@@ -71,14 +82,36 @@ impl Database {
     }
 
     pub fn exec(&mut self, sql: &str) -> Result<QueryResult, String> {
-        let stmt = self.prepare(sql)?;
-        self.exec_prepared_params(&stmt, &[])
+        self.execute_with_params(sql, &[])
+    }
+
+    pub fn execute_with_params(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult, String> {
+        let ast = parse_sql(sql).map_err(|e| format!("parse error at {}: {}", e.pos, e.message))?;
+        self.exec_statement_with_params(ast, params)
     }
 
     pub fn exec_statement(&mut self, ast: Statement) -> Result<QueryResult, String> {
+        self.exec_statement_with_params(ast, &[])
+    }
+
+    pub fn exec_statement_with_params(&mut self, mut ast: Statement, params: &[Value]) -> Result<QueryResult, String> {
+        drizzle_exec::resolve_limit_offset(&mut ast, params)?;
         let plan = bind_statement(&self.tables, &self.table_names, ast)?;
         let stmt = PreparedStmt { plan };
-        self.exec_prepared_params(&stmt, &[])
+        let mut pvals: Vec<ParamVal> = Vec::with_capacity(params.len());
+        let mut i = 0;
+        while i < params.len() {
+            let pv = match &params[i] {
+                Value::Null => ParamVal::Null,
+                Value::Integer(v) => ParamVal::Int(*v),
+                Value::Real(v) => ParamVal::Real(*v),
+                Value::Text(s) => ParamVal::Text(s.as_str()),
+                Value::Blob(b) => ParamVal::Blob(b.as_slice()),
+            };
+            pvals.push(pv);
+            i += 1;
+        }
+        self.exec_prepared_params(&stmt, &pvals)
     }
 
     pub fn prepare(&self, sql: &str) -> Result<PreparedStmt, String> {
@@ -87,7 +120,7 @@ impl Database {
         Ok(PreparedStmt { plan })
     }
 
-    fn find_table_idx(&self, name: &str) -> Result<usize, String> {
+    pub(crate) fn find_table_idx(&self, name: &str) -> Result<usize, String> {
         let key = name.to_ascii_lowercase();
         self.table_names
             .get(&key)
@@ -95,14 +128,14 @@ impl Database {
             .ok_or_else(|| format!("no such table: {}", name))
     }
 
-    fn table_ref(&self, idx: usize) -> Result<&Table, String> {
+    pub(crate) fn table_ref(&self, idx: usize) -> Result<&Table, String> {
         self.tables
             .get(idx)
             .and_then(|t| t.as_ref())
             .ok_or_else(|| "table was dropped".to_string())
     }
 
-    fn table_mut(&mut self, idx: usize) -> Result<&mut Table, String> {
+    pub(crate) fn table_mut(&mut self, idx: usize) -> Result<&mut Table, String> {
         self.tables
             .get_mut(idx)
             .and_then(|t| t.as_mut())
@@ -133,24 +166,36 @@ impl Database {
             Plan::CreateTable(c) => self.exec_create_table(c),
             Plan::DropTable(d) => self.exec_drop_table(d),
             Plan::AlterTable(a) => self.exec_alter_table(a),
+            Plan::RenameTable { old_name, new_name } => meta::exec_rename_table(self, old_name, new_name),
             Plan::CreateIndex(ci) => self.exec_create_index(ci),
             Plan::DropIndex(di) => self.exec_drop_index(di),
             Plan::Explain(inner) => Ok(explain_plan(&self.tables, inner)),
             Plan::Begin => {
                 self.in_txn = true;
+                self.implicit_txn = false;
                 self.undo_log.clear();
+                self.savepoints.clear();
                 Ok(QueryResult::Ok)
             }
             Plan::Commit => {
                 self.in_txn = false;
+                self.implicit_txn = false;
                 self.undo_log.clear();
+                self.savepoints.clear();
                 self.wal
                     .commit()
                     .map_err(|e| format!("wal commit error: {:?}", e))?;
                 Ok(QueryResult::Ok)
             }
             Plan::Rollback => self.exec_rollback(),
+            Plan::Savepoint(name) => meta::exec_savepoint(self, name),
+            Plan::ReleaseSavepoint(name) => meta::exec_release_savepoint(self, name),
+            Plan::RollbackToSavepoint(name) => meta::exec_rollback_to_savepoint(self, name),
             Plan::Pragma { name, value } => {
+                if name.eq_ignore_ascii_case("table_info") {
+                    let tname = value.as_deref().ok_or_else(|| "PRAGMA table_info requires a table name".to_string())?;
+                    return meta::exec_pragma_table_info(self, tname);
+                }
                 if name.eq_ignore_ascii_case("wal_checkpoint") {
                     let _ = value;
                     self.wal
@@ -165,6 +210,10 @@ impl Database {
                 col_map,
                 values,
             } => self.exec_insert(*table_idx, table_name, col_map, values, params),
+            Plan::InsertExt(ins) => drizzle_exec::exec_insert_ext(self, ins, params),
+            Plan::UpdateReturning(upd) => drizzle_exec::exec_update_returning(self, upd, params),
+            Plan::DeleteReturning(del) => drizzle_exec::exec_delete_returning(self, del, params),
+            Plan::SelectSqliteMaster(sel) => meta::exec_sqlite_master(self, sel, params),
             plan if is_select_plan(plan) => exec_select_plan(&self.tables, plan, params),
             Plan::UpdatePointPkInt {
                 table_idx,
@@ -621,7 +670,15 @@ impl Database {
             return Err(format!("table {} already exists", c.name));
         }
         let schema = TableSchema::new(c.name.clone(), c.columns.clone());
-        let table = Table::new(schema);
+        let mut table = Table::new(schema);
+        let mut ci = 0;
+        while ci < c.columns.len() {
+            if c.columns[ci].unique && !c.columns[ci].primary_key {
+                let idx_name = format!("sqlite_autoindex_{}_{}", c.name, ci + 1);
+                let _ = table.add_index(idx_name, ci, true);
+            }
+            ci += 1;
+        }
         let idx = self.tables.len();
         self.tables.push(Some(table));
         self.table_names.insert(key, idx);
@@ -800,6 +857,7 @@ impl Database {
                             ParamVal::Int(v) => table.store.columns[ci].set_int(slot, v),
                             ParamVal::Real(v) => table.store.columns[ci].set_real(slot, v),
                             ParamVal::Text(s) => table.store.columns[ci].set_text(slot, s),
+                            ParamVal::Blob(b) => table.write_value(ci, slot, &Value::Blob(b.to_vec())),
                             ParamVal::Null => table.store.set_null(ci, slot, true),
                         }
                     }
@@ -863,68 +921,16 @@ impl Database {
             }
         }
 
+        self.last_insert_rowid = pk;
         self.last_changes = 1;
         Ok(QueryResult::Affected(1))
     }
 
     fn exec_rollback(&mut self) -> Result<QueryResult, String> {
-        while let Some(entry) = self.undo_log.pop() {
-            match entry {
-                UndoEntry::Insert { table_name, pk } => {
-                    if let Ok(idx) = self.find_table_idx(&table_name) {
-                        if let Ok(table) = self.table_mut(idx) {
-                            let _ = table.store.delete_by_pk(pk);
-                        }
-                    }
-                }
-                UndoEntry::UpdateInt {
-                    table_name,
-                    slot,
-                    col,
-                    old_val,
-                } => {
-                    if let Ok(idx) = self.find_table_idx(&table_name) {
-                        if let Ok(table) = self.table_mut(idx) {
-                            table.store.columns[col].set_int(slot, old_val);
-                        }
-                    }
-                }
-                UndoEntry::UpdateRow {
-                    table_name,
-                    slot,
-                    old_row,
-                } => {
-                    if let Ok(idx) = self.find_table_idx(&table_name) {
-                        if let Ok(table) = self.table_mut(idx) {
-                            let mut c = 0;
-                            while c < old_row.len() {
-                                table.write_value(c, slot, &old_row[c]);
-                                c += 1;
-                            }
-                        }
-                    }
-                }
-                UndoEntry::Delete {
-                    table_name,
-                    pk,
-                    old_row,
-                } => {
-                    if let Ok(idx) = self.find_table_idx(&table_name) {
-                        if let Ok(table) = self.table_mut(idx) {
-                            if let Ok(slot) = table.store.alloc_slot(pk) {
-                                let s = slot as usize;
-                                let mut c = 0;
-                                while c < old_row.len() {
-                                    table.write_value(c, s, &old_row[c]);
-                                    c += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        meta::rollback_undo_to(self, 0);
         self.in_txn = false;
+        self.implicit_txn = false;
+        self.savepoints.clear();
         Ok(QueryResult::Ok)
     }
 

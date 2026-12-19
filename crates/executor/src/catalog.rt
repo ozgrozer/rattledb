@@ -55,6 +55,7 @@ pub enum ParamVal<'a> {
     Int(i64),
     Real(f64),
     Text(&'a str),
+    Blob(&'a [u8]),
 }
 
 impl<'a> ParamVal<'a> {
@@ -87,6 +88,7 @@ impl<'a> ParamVal<'a> {
             ParamVal::Int(v) => Value::Integer(*v),
             ParamVal::Real(v) => Value::Real(*v),
             ParamVal::Text(s) => Value::Text((*s).to_string()),
+            ParamVal::Blob(b) => Value::Blob((*b).to_vec()),
         }
     }
 }

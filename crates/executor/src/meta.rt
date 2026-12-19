@@ -1,0 +1,334 @@
+// SQLite metadata queries (PRAGMA table_info, sqlite_master), ALTER TABLE RENAME TO,
+// and SAVEPOINT / RELEASE / ROLLBACK TO transaction helpers.
+
+use std::collections::HashMap;
+use sql_parser::{ColumnDef, DataType, DefaultExpr, SelectStmt, Statement};
+use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
+use crate::engine::Database;
+use crate::eval::exec_select_plan;
+use crate::plan::bind_statement;
+
+fn format_data_type(dt: &DataType) -> &'static str {
+    match dt {
+        DataType::Integer => "INTEGER",
+        DataType::Real => "REAL",
+        DataType::Text => "TEXT",
+        DataType::Blob => "BLOB",
+    }
+}
+
+fn format_default_sql(def: &DefaultExpr) -> String {
+    match def {
+        DefaultExpr::Null => "NULL".to_string(),
+        DefaultExpr::Integer(v) => format!("{}", v),
+        DefaultExpr::Real(v) => format!("{}", v),
+        DefaultExpr::Text(s) => format!("'{}'", s.replace("'", "''")),
+        DefaultExpr::CurrentTimestamp => "CURRENT_TIMESTAMP".to_string(),
+    }
+}
+
+fn format_create_table_sql(schema: &TableSchema) -> String {
+    let mut sql = format!("CREATE TABLE \"{}\" (", schema.name);
+    let mut i = 0;
+    while i < schema.columns.len() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let col = &schema.columns[i];
+        sql.push_str(&format!("\"{}\" {}", col.name, format_data_type(&col.data_type)));
+        if col.primary_key {
+            sql.push_str(" PRIMARY KEY");
+        }
+        if col.autoincrement {
+            sql.push_str(" AUTOINCREMENT");
+        }
+        if col.not_null && !col.primary_key {
+            sql.push_str(" NOT NULL");
+        }
+        if col.unique && !col.primary_key {
+            sql.push_str(" UNIQUE");
+        }
+        if let Some(ref d) = col.default_val {
+            sql.push_str(" DEFAULT ");
+            sql.push_str(&format_default_sql(d));
+        }
+        i += 1;
+    }
+    sql.push(')');
+    sql
+}
+
+pub fn exec_pragma_table_info(db: &Database, table_name: &str) -> Result<QueryResult, String> {
+    let tidx = db.find_table_idx(table_name)?;
+    let table = db.table_ref(tidx)?;
+    let mut rows: Vec<Row> = Vec::with_capacity(table.schema.columns.len());
+    let mut i = 0;
+    while i < table.schema.columns.len() {
+        let col = &table.schema.columns[i];
+        let dflt = match &col.default_val {
+            Some(d) => Value::Text(format_default_sql(d)),
+            None => Value::Null,
+        };
+        rows.push(vec![
+            Value::Integer(i as i64),
+            Value::Text(col.name.clone()),
+            Value::Text(format_data_type(&col.data_type).to_string()),
+            Value::Integer(if col.not_null { 1 } else { 0 }),
+            dflt,
+            Value::Integer(if col.primary_key { 1 } else { 0 }),
+        ]);
+        i += 1;
+    }
+    Ok(QueryResult::Rows {
+        columns: vec![
+            "cid".to_string(),
+            "name".to_string(),
+            "type".to_string(),
+            "notnull".to_string(),
+            "dflt_value".to_string(),
+            "pk".to_string(),
+        ],
+        rows,
+    })
+}
+
+fn mk_col(name: &str, data_type: DataType) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        data_type,
+        primary_key: false,
+        not_null: false,
+        autoincrement: false,
+        unique: false,
+        default_val: None,
+    }
+}
+
+pub fn exec_sqlite_master(
+    db: &Database,
+    sel: &SelectStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let schema = TableSchema::new(
+        sel.table.clone(),
+        vec![
+            mk_col("type", DataType::Text),
+            mk_col("name", DataType::Text),
+            mk_col("tbl_name", DataType::Text),
+            mk_col("rootpage", DataType::Integer),
+            mk_col("sql", DataType::Text),
+        ],
+    );
+    let mut vtable = Table::new(schema);
+    let mut rowid: i64 = 1;
+
+    let mut ti = 0;
+    while ti < db.tables.len() {
+        if let Some(ref table) = db.tables[ti] {
+            let slot = vtable.store.alloc_slot(rowid)? as usize;
+            let create_sql = format_create_table_sql(&table.schema);
+            vtable.write_value(0, slot, &Value::Text("table".to_string()));
+            vtable.write_value(1, slot, &Value::Text(table.schema.name.clone()));
+            vtable.write_value(2, slot, &Value::Text(table.schema.name.clone()));
+            vtable.write_value(3, slot, &Value::Integer((ti + 2) as i64));
+            vtable.write_value(4, slot, &Value::Text(create_sql));
+            rowid += 1;
+
+            let mut ii = 0;
+            while ii < table.indexes.len() {
+                let idx = &table.indexes[ii];
+                let col_name = &table.schema.columns[idx.col_idx].name;
+                let idx_sql = if idx.unique {
+                    format!(
+                        "CREATE UNIQUE INDEX \"{}\" ON \"{}\" (\"{}\")",
+                        idx.name, table.schema.name, col_name
+                    )
+                } else {
+                    format!(
+                        "CREATE INDEX \"{}\" ON \"{}\" (\"{}\")",
+                        idx.name, table.schema.name, col_name
+                    )
+                };
+                let islot = vtable.store.alloc_slot(rowid)? as usize;
+                vtable.write_value(0, islot, &Value::Text("index".to_string()));
+                vtable.write_value(1, islot, &Value::Text(idx.name.clone()));
+                vtable.write_value(2, islot, &Value::Text(table.schema.name.clone()));
+                vtable.write_value(3, islot, &Value::Integer((ti + 100 + ii) as i64));
+                vtable.write_value(4, islot, &Value::Text(idx_sql));
+                rowid += 1;
+                ii += 1;
+            }
+        }
+        ti += 1;
+    }
+
+    let vtables = vec![Some(vtable)];
+    let mut vnames: HashMap<String, usize> = HashMap::new();
+    vnames.insert("__sqlite_master_view".to_string(), 0);
+    let mut sel_clone = sel.clone();
+    sel_clone.table = "__sqlite_master_view".to_string();
+
+    let plan = bind_statement(&vtables, &vnames, Statement::Select(sel_clone))?;
+    exec_select_plan(&vtables, &plan, params)
+}
+
+pub fn exec_rename_table(
+    db: &mut Database,
+    old_name: &str,
+    new_name: &str,
+) -> Result<QueryResult, String> {
+    let old_key = old_name.to_ascii_lowercase();
+    let new_key = new_name.to_ascii_lowercase();
+    if db.table_names.contains_key(&new_key) {
+        return Err(format!("table {} already exists", new_name));
+    }
+    let idx = db
+        .table_names
+        .remove(&old_key)
+        .ok_or_else(|| format!("no such table: {}", old_name))?;
+    if let Some(ref mut t) = db.tables[idx] {
+        t.schema.name = new_name.to_string();
+    }
+    db.table_names.insert(new_key, idx);
+    db.last_changes = 0;
+    Ok(QueryResult::Ok)
+}
+
+pub fn exec_savepoint(db: &mut Database, name: &str) -> Result<QueryResult, String> {
+    if !db.in_txn {
+        db.in_txn = true;
+        db.implicit_txn = true;
+        db.undo_log.clear();
+    }
+    let key = name.to_ascii_lowercase();
+    let undo_pos = db.undo_log.len();
+    db.savepoints.push((key, undo_pos));
+    Ok(QueryResult::Ok)
+}
+
+pub fn exec_release_savepoint(db: &mut Database, name: &str) -> Result<QueryResult, String> {
+    let key = name.to_ascii_lowercase();
+    let mut found: Option<usize> = None;
+    let mut i = db.savepoints.len();
+    while i > 0 {
+        i -= 1;
+        if db.savepoints[i].0 == key {
+            found = Some(i);
+            break;
+        }
+    }
+    let idx = found.ok_or_else(|| format!("no such savepoint: {}", name))?;
+    db.savepoints.truncate(idx);
+    if db.savepoints.is_empty() && db.implicit_txn {
+        db.in_txn = false;
+        db.implicit_txn = false;
+        db.undo_log.clear();
+        db.wal
+            .commit()
+            .map_err(|e| format!("wal commit error: {:?}", e))?;
+    }
+    Ok(QueryResult::Ok)
+}
+
+pub fn exec_rollback_to_savepoint(db: &mut Database, name: &str) -> Result<QueryResult, String> {
+    let key = name.to_ascii_lowercase();
+    let mut found: Option<usize> = None;
+    let mut i = db.savepoints.len();
+    while i > 0 {
+        i -= 1;
+        if db.savepoints[i].0 == key {
+            found = Some(i);
+            break;
+        }
+    }
+    let idx = found.ok_or_else(|| format!("no such savepoint: {}", name))?;
+    let target_undo_len = db.savepoints[idx].1;
+    // Per SQLite semantics: ROLLBACK TO keeps the named savepoint itself active,
+    // discarding only savepoints created after it.
+    db.savepoints.truncate(idx + 1);
+    rollback_undo_to(db, target_undo_len);
+    Ok(QueryResult::Ok)
+}
+
+pub fn rollback_undo_to(db: &mut Database, target_len: usize) {
+    let mut touched: Vec<usize> = Vec::new();
+    while db.undo_log.len() > target_len {
+        let entry = match db.undo_log.pop() {
+            Some(e) => e,
+            None => break,
+        };
+        match entry {
+            UndoEntry::Insert { table_name, pk } => {
+                if let Ok(idx) = db.find_table_idx(&table_name) {
+                    if let Ok(table) = db.table_mut(idx) {
+                        let _ = table.store.delete_by_pk(pk);
+                    }
+                    if !touched.contains(&idx) {
+                        touched.push(idx);
+                    }
+                }
+            }
+            UndoEntry::UpdateInt {
+                table_name,
+                slot,
+                col,
+                old_val,
+            } => {
+                if let Ok(idx) = db.find_table_idx(&table_name) {
+                    if let Ok(table) = db.table_mut(idx) {
+                        table.store.columns[col].set_int(slot, old_val);
+                    }
+                    if !touched.contains(&idx) {
+                        touched.push(idx);
+                    }
+                }
+            }
+            UndoEntry::UpdateRow {
+                table_name,
+                slot,
+                old_row,
+            } => {
+                if let Ok(idx) = db.find_table_idx(&table_name) {
+                    if let Ok(table) = db.table_mut(idx) {
+                        let mut c = 0;
+                        while c < old_row.len() {
+                            table.write_value(c, slot, &old_row[c]);
+                            c += 1;
+                        }
+                    }
+                    if !touched.contains(&idx) {
+                        touched.push(idx);
+                    }
+                }
+            }
+            UndoEntry::Delete {
+                table_name,
+                pk,
+                old_row,
+            } => {
+                if let Ok(idx) = db.find_table_idx(&table_name) {
+                    if let Ok(table) = db.table_mut(idx) {
+                        if let Ok(slot) = table.store.alloc_slot(pk) {
+                            let s = slot as usize;
+                            let mut c = 0;
+                            while c < old_row.len() {
+                                table.write_value(c, s, &old_row[c]);
+                                c += 1;
+                            }
+                        }
+                    }
+                    if !touched.contains(&idx) {
+                        touched.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    while i < touched.len() {
+        if let Ok(table) = db.table_mut(touched[i]) {
+            let _ = table.rebuild_all_secondary_indexes();
+        }
+        i += 1;
+    }
+}

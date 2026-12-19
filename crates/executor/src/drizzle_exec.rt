@@ -1,0 +1,788 @@
+// Drizzle / SQLite SQL extensions:
+// - execute_with_params (LIMIT/OFFSET ? resolution + ParamVal::Blob)
+// - INSERT with AUTOINCREMENT, DEFAULT, multi-row VALUES, ON CONFLICT DO NOTHING / DO UPDATE (excluded.*), RETURNING
+// - UPDATE / DELETE with RETURNING
+// - SAVEPOINT / RELEASE / ROLLBACK TO
+// - PRAGMA table_info(table) and virtual sqlite_master table
+// - ALTER TABLE ... RENAME TO ...
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+use sql_parser::{
+    BinOp, ColumnDef, DataType, DefaultExpr, DeleteStmt, Expr, InsertStmt, Literal,
+    OnConflictAction, SelectItem, SelectStmt, Statement, UpdateStmt,
+};
+use storage::{DurabilityMode, WalRecordKind};
+use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
+use crate::engine::Database;
+use crate::eval::{cmp_values, eval_bool_expr, eval_static_expr, eval_value_expr, exec_select_plan};
+use crate::plan::bind_statement;
+use crate::wal_codec;
+
+/// Returns current UTC timestamp formatted as "YYYY-MM-DD HH:MM:SS".
+pub fn current_timestamp_utc() -> String {
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => 0,
+    };
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year, m, d, hour, minute, second
+    )
+}
+
+pub fn eval_default_expr(def: &DefaultExpr) -> Value {
+    match def {
+        DefaultExpr::Null => Value::Null,
+        DefaultExpr::Integer(v) => Value::Integer(*v),
+        DefaultExpr::Real(v) => Value::Real(*v),
+        DefaultExpr::Text(s) => Value::Text(s.clone()),
+        DefaultExpr::CurrentTimestamp => Value::Text(current_timestamp_utc()),
+    }
+}
+
+pub fn resolve_limit_offset(stmt: &mut Statement, params: &[Value]) -> Result<(), String> {
+    if let Statement::Select(ref mut sel) = stmt {
+        if let Some(pidx) = sel.limit_param {
+            if pidx >= params.len() {
+                return Err(format!("missing parameter ?{} for LIMIT", pidx + 1));
+            }
+            let n = params[pidx]
+                .as_i64()
+                .ok_or_else(|| "LIMIT parameter must be an integer".to_string())?;
+            if n < 0 {
+                return Err("LIMIT must be non-negative".to_string());
+            }
+            sel.limit = Some(n as usize);
+            sel.limit_param = None;
+        }
+        if let Some(pidx) = sel.offset_param {
+            if pidx >= params.len() {
+                return Err(format!("missing parameter ?{} for OFFSET", pidx + 1));
+            }
+            let n = params[pidx]
+                .as_i64()
+                .ok_or_else(|| "OFFSET parameter must be an integer".to_string())?;
+            if n < 0 {
+                return Err("OFFSET must be non-negative".to_string());
+            }
+            sel.offset = Some(n as usize);
+            sel.offset_param = None;
+        }
+    }
+    Ok(())
+}
+
+fn returning_plan(
+    table: &Table,
+    items: &[SelectItem],
+) -> Result<(Vec<String>, Vec<usize>), String> {
+    let mut names = Vec::new();
+    let mut cols = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        match &items[i] {
+            SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                let mut c = 0;
+                while c < table.schema.columns.len() {
+                    names.push(table.schema.columns[c].name.clone());
+                    cols.push(c);
+                    c += 1;
+                }
+            }
+            SelectItem::Column(name) | SelectItem::QualifiedColumn { column: name, .. } => {
+                let ci = table
+                    .schema
+                    .col_index(name)
+                    .ok_or_else(|| format!("no such column in RETURNING: {}", name))?;
+                names.push(table.schema.columns[ci].name.clone());
+                cols.push(ci);
+            }
+            SelectItem::Aggregate { .. } => {
+                return Err("aggregates are not allowed in RETURNING".to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok((names, cols))
+}
+
+fn project_row(full_row: &[Value], proj_cols: &[usize]) -> Row {
+    let mut out = Vec::with_capacity(proj_cols.len());
+    let mut i = 0;
+    while i < proj_cols.len() {
+        out.push(full_row[proj_cols[i]].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Evaluate an expression in ON CONFLICT DO UPDATE context, where
+/// excluded.<col> reads from excluded_row and <col> / <table>.<col> reads from existing_row.
+fn eval_conflict_expr(
+    table: &Table,
+    existing_row: &[Value],
+    excluded_row: &[Value],
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::CurrentTimestamp => Ok(Value::Text(current_timestamp_utc())),
+        Expr::Default => Ok(Value::Null),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::Column(name) => {
+            let ci = table
+                .schema
+                .col_index(name)
+                .ok_or_else(|| format!("no such column: {}", name))?;
+            Ok(existing_row[ci].clone())
+        }
+        Expr::QualifiedColumn { table: tname, column } => {
+            let ci = table
+                .schema
+                .col_index(column)
+                .ok_or_else(|| format!("no such column: {}", column))?;
+            if tname.eq_ignore_ascii_case("excluded") {
+                Ok(excluded_row[ci].clone())
+            } else {
+                Ok(existing_row[ci].clone())
+            }
+        }
+        Expr::UnaryNeg(inner) => {
+            match eval_conflict_expr(table, existing_row, excluded_row, inner, params)? {
+                Value::Integer(v) => Ok(Value::Integer(-v)),
+                Value::Real(v) => Ok(Value::Real(-v)),
+                Value::Null => Ok(Value::Null),
+                _ => Err("cannot negate non-numeric value".to_string()),
+            }
+        }
+        Expr::Binary { left, op, right } => {
+            let lv = eval_conflict_expr(table, existing_row, excluded_row, left, params)?;
+            let rv = eval_conflict_expr(table, existing_row, excluded_row, right, params)?;
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => match (&lv, &rv) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Integer(a), Value::Integer(b)) => match op {
+                        BinOp::Add => Ok(Value::Integer(a.wrapping_add(*b))),
+                        BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(*b))),
+                        BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(*b))),
+                        BinOp::Div => {
+                            if *b == 0 {
+                                Ok(Value::Null)
+                            } else {
+                                Ok(Value::Integer(a / b))
+                            }
+                        }
+                        _ => Ok(Value::Null),
+                    },
+                    _ => {
+                        let a = lv.as_f64().unwrap_or(0.0);
+                        let b = rv.as_f64().unwrap_or(0.0);
+                        match op {
+                            BinOp::Add => Ok(Value::Real(a + b)),
+                            BinOp::Sub => Ok(Value::Real(a - b)),
+                            BinOp::Mul => Ok(Value::Real(a * b)),
+                            BinOp::Div => {
+                                if b == 0.0 {
+                                    Ok(Value::Null)
+                                } else {
+                                    Ok(Value::Real(a / b))
+                                }
+                            }
+                            _ => Ok(Value::Null),
+                        }
+                    }
+                },
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                        return Ok(Value::Integer(0));
+                    }
+                    let ord = cmp_values(&lv, &rv);
+                    let b = match op {
+                        BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                        BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                        BinOp::Lt => ord == std::cmp::Ordering::Less,
+                        BinOp::Le => ord != std::cmp::Ordering::Greater,
+                        BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                        BinOp::Ge => ord != std::cmp::Ordering::Less,
+                        _ => false,
+                    };
+                    Ok(Value::Integer(if b { 1 } else { 0 }))
+                }
+                BinOp::And => {
+                    let a = lv.as_i64().unwrap_or(0) != 0;
+                    let b = rv.as_i64().unwrap_or(0) != 0;
+                    Ok(Value::Integer(if a && b { 1 } else { 0 }))
+                }
+                BinOp::Or => {
+                    let a = lv.as_i64().unwrap_or(0) != 0;
+                    let b = rv.as_i64().unwrap_or(0) != 0;
+                    Ok(Value::Integer(if a || b { 1 } else { 0 }))
+                }
+            }
+        }
+        _ => eval_static_expr(expr, params),
+    }
+}
+
+/// Find a conflicting existing slot (if any) for candidate_row on PK or UNIQUE indexes.
+fn find_conflict_slot(
+    table: &Table,
+    pk: i64,
+    candidate_row: &[Value],
+    target_cols: &[usize],
+) -> Option<usize> {
+    let check_all = target_cols.is_empty();
+    let pk_col = table.schema.pk_col;
+
+    if let Some(pkc) = pk_col {
+        if check_all || target_cols.contains(&pkc) {
+            if let Some(slot) = table.store.pk_index.get(pk) {
+                return Some(slot as usize);
+            }
+        }
+    }
+
+    let mut ii = 0;
+    while ii < table.indexes.len() {
+        let idx = &table.indexes[ii];
+        if idx.unique && (check_all || target_cols.contains(&idx.col_idx)) {
+            let val = &candidate_row[idx.col_idx];
+            if !matches!(val, Value::Null) {
+                let mut found: Vec<u32> = Vec::new();
+                match val {
+                    Value::Integer(v) => idx.lookup_int_eq(*v, &mut found),
+                    Value::Text(s) => idx.lookup_text_eq(s.as_str(), &mut found),
+                    _ => {}
+                }
+                if !found.is_empty() {
+                    return Some(found[0] as usize);
+                }
+            }
+        }
+        ii += 1;
+    }
+
+    None
+}
+
+pub fn exec_insert_ext(
+    db: &mut Database,
+    ins: &InsertStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let table_idx = db.find_table_idx(&ins.table)?;
+    let (table_name, ncols, pk_col, col_map, ret_names, ret_cols, target_cols) = {
+        let table = db.table_ref(table_idx)?;
+        let ncols = table.schema.columns.len();
+        let col_map = match &ins.columns {
+            Some(cols) => {
+                let mut map = Vec::with_capacity(cols.len());
+                let mut i = 0;
+                while i < cols.len() {
+                    let ci = table
+                        .schema
+                        .col_index(&cols[i])
+                        .ok_or_else(|| format!("no such column: {}", cols[i]))?;
+                    map.push(ci);
+                    i += 1;
+                }
+                map
+            }
+            None => {
+                let mut map = Vec::with_capacity(ncols);
+                let mut i = 0;
+                while i < ncols {
+                    map.push(i);
+                    i += 1;
+                }
+                map
+            }
+        };
+        let (rnames, rcols) = if ins.returning.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            returning_plan(table, &ins.returning)?
+        };
+        let mut tcols = Vec::new();
+        if let Some(ref oc) = ins.on_conflict {
+            let mut k = 0;
+            while k < oc.target_columns.len() {
+                let ci = table
+                    .schema
+                    .col_index(&oc.target_columns[k])
+                    .ok_or_else(|| format!("no such column in ON CONFLICT: {}", oc.target_columns[k]))?;
+                tcols.push(ci);
+                k += 1;
+            }
+        }
+        (
+            table.schema.name.clone(),
+            ncols,
+            table.schema.pk_col,
+            col_map,
+            rnames,
+            rcols,
+            tcols,
+        )
+    };
+
+    let mut all_tuples: Vec<&[Expr]> = Vec::with_capacity(1 + ins.extra_rows.len());
+    all_tuples.push(ins.values.as_slice());
+    let mut r = 0;
+    while r < ins.extra_rows.len() {
+        all_tuples.push(ins.extra_rows[r].as_slice());
+        r += 1;
+    }
+
+    let mut total_changes: usize = 0;
+    let mut ret_rows: Vec<Row> = Vec::new();
+    let write_wal = !db.replaying && db.wal.mode != DurabilityMode::Memory;
+
+    let mut ri = 0;
+    while ri < all_tuples.len() {
+        let tuple = all_tuples[ri];
+        if col_map.len() != tuple.len() {
+            return Err(format!(
+                "INSERT column count ({}) does not match value count ({})",
+                col_map.len(),
+                tuple.len()
+            ));
+        }
+
+        let mut candidate: Vec<Value> = Vec::with_capacity(ncols);
+        {
+            let table = db.table_ref(table_idx)?;
+            let mut c = 0;
+            while c < ncols {
+                let def_val = match &table.schema.columns[c].default_val {
+                    Some(d) => eval_default_expr(d),
+                    None => Value::Null,
+                };
+                candidate.push(def_val);
+                c += 1;
+            }
+        }
+
+        let mut i = 0;
+        while i < col_map.len() {
+            let ci = col_map[i];
+            match &tuple[i] {
+                Expr::Default => {}
+                Expr::CurrentTimestamp => {
+                    candidate[ci] = Value::Text(current_timestamp_utc());
+                }
+                expr => {
+                    candidate[ci] = eval_static_expr(expr, params)?;
+                }
+            }
+            i += 1;
+        }
+
+        let pk: i64 = {
+            let table = db.table_ref(table_idx)?;
+            if let Some(pkc) = pk_col {
+                match &candidate[pkc] {
+                    Value::Null => table.store.next_auto_pk,
+                    Value::Integer(v) => *v,
+                    other => {
+                        return Err(format!(
+                            "primary key must be an integer, got {}",
+                            other.display_string()
+                        ));
+                    }
+                }
+            } else {
+                table.store.next_auto_pk
+            }
+        };
+        if let Some(pkc) = pk_col {
+            candidate[pkc] = Value::Integer(pk);
+        }
+
+        {
+            let table = db.table_ref(table_idx)?;
+            let mut c = 0;
+            while c < ncols {
+                if table.schema.columns[c].not_null && matches!(candidate[c], Value::Null) {
+                    return Err(format!(
+                        "NOT NULL constraint failed: {}.{}",
+                        table_name, table.schema.columns[c].name
+                    ));
+                }
+                c += 1;
+            }
+        }
+
+        if let Some(ref oc) = ins.on_conflict {
+            let conflict_slot = {
+                let table = db.table_ref(table_idx)?;
+                find_conflict_slot(table, pk, &candidate, &target_cols)
+            };
+            if let Some(slot) = conflict_slot {
+                match &oc.action {
+                    OnConflictAction::DoNothing => {
+                        ri += 1;
+                        continue;
+                    }
+                    OnConflictAction::DoUpdate {
+                        assignments,
+                        selection,
+                    } => {
+                        let (should_update, existing_row, existing_pk) = {
+                            let table = db.table_ref(table_idx)?;
+                            let erow = table.read_full_row(slot);
+                            let epk = table.store.slot_pk[slot];
+                            let ok = match selection {
+                                Some(sel_expr) => {
+                                    let v = eval_conflict_expr(
+                                        table,
+                                        &erow,
+                                        &candidate,
+                                        sel_expr,
+                                        params,
+                                    )?;
+                                    v.as_i64().unwrap_or(0) != 0
+                                }
+                                None => true,
+                            };
+                            (ok, erow, epk)
+                        };
+                        if !should_update {
+                            ri += 1;
+                            continue;
+                        }
+
+                        let mut updates: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
+                        {
+                            let table = db.table_ref(table_idx)?;
+                            let mut a = 0;
+                            while a < assignments.len() {
+                                let ci = table
+                                    .schema
+                                    .col_index(&assignments[a].column)
+                                    .ok_or_else(|| {
+                                        format!("no such column: {}", assignments[a].column)
+                                    })?;
+                                let v = eval_conflict_expr(
+                                    table,
+                                    &existing_row,
+                                    &candidate,
+                                    &assignments[a].value,
+                                    params,
+                                )?;
+                                updates.push((ci, v));
+                                a += 1;
+                            }
+                        }
+
+                        let updated_row = {
+                            let table = db.table_mut(table_idx)?;
+                            table.index_remove_slot(slot);
+                            let mut u = 0;
+                            while u < updates.len() {
+                                table.write_value(updates[u].0, slot, &updates[u].1);
+                                u += 1;
+                            }
+                            if let Err(e) = table.index_insert_slot(slot) {
+                                let mut c = 0;
+                                while c < existing_row.len() {
+                                    table.write_value(c, slot, &existing_row[c]);
+                                    c += 1;
+                                }
+                                let _ = table.index_insert_slot(slot);
+                                return Err(e);
+                            }
+                            table.read_full_row(slot)
+                        };
+
+                        if db.in_txn {
+                            db.undo_log.push(UndoEntry::UpdateRow {
+                                table_name: table_name.clone(),
+                                slot,
+                                old_row: existing_row,
+                            });
+                        }
+                        if write_wal {
+                            let payload =
+                                wal_codec::encode_update(&table_name, existing_pk, &updated_row);
+                            db.wal
+                                .append(WalRecordKind::Update, &payload)
+                                .map_err(|e| format!("wal append error: {:?}", e))?;
+                        }
+                        total_changes += 1;
+                        if !ret_cols.is_empty() {
+                            ret_rows.push(project_row(&updated_row, &ret_cols));
+                        }
+                        ri += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let inserted_row = {
+            let table = db.table_mut(table_idx)?;
+            let slot = table.store.alloc_slot(pk)? as usize;
+            let mut c = 0;
+            while c < ncols {
+                table.write_value(c, slot, &candidate[c]);
+                c += 1;
+            }
+            if let Err(e) = table.index_insert_slot(slot) {
+                table.store.delete_by_pk(pk);
+                return Err(e);
+            }
+            table.read_full_row(slot)
+        };
+
+        if db.in_txn {
+            db.undo_log.push(UndoEntry::Insert {
+                table_name: table_name.clone(),
+                pk,
+            });
+        }
+        if write_wal {
+            let payload = wal_codec::encode_insert(&table_name, pk, &inserted_row);
+            db.wal
+                .append(WalRecordKind::Insert, &payload)
+                .map_err(|e| format!("wal append error: {:?}", e))?;
+        }
+        db.last_insert_rowid = pk;
+        total_changes += 1;
+        if !ret_cols.is_empty() {
+            ret_rows.push(project_row(&inserted_row, &ret_cols));
+        }
+
+        ri += 1;
+    }
+
+    if write_wal && !db.in_txn && total_changes > 0 {
+        db.wal
+            .commit()
+            .map_err(|e| format!("wal commit error: {:?}", e))?;
+    }
+
+    db.last_changes = total_changes;
+    if !ret_cols.is_empty() {
+        Ok(QueryResult::Rows {
+            columns: ret_names,
+            rows: ret_rows,
+        })
+    } else {
+        Ok(QueryResult::Affected(total_changes))
+    }
+}
+
+pub fn exec_update_returning(
+    db: &mut Database,
+    upd: &UpdateStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let table_idx = db.find_table_idx(&upd.table)?;
+    let (table_name, ret_names, ret_cols, assign_cols) = {
+        let table = db.table_ref(table_idx)?;
+        let (rnames, rcols) = returning_plan(table, &upd.returning)?;
+        let mut acols = Vec::with_capacity(upd.assignments.len());
+        let mut i = 0;
+        while i < upd.assignments.len() {
+            let ci = table
+                .schema
+                .col_index(&upd.assignments[i].column)
+                .ok_or_else(|| format!("no such column: {}", upd.assignments[i].column))?;
+            acols.push(ci);
+            i += 1;
+        }
+        (table.schema.name.clone(), rnames, rcols, acols)
+    };
+
+    let matching_slots: Vec<usize> = {
+        let table = db.table_ref(table_idx)?;
+        let mut slots = Vec::new();
+        let n = table.store.alive.len();
+        let mut s = 0;
+        while s < n {
+            if table.store.alive[s] != 0 {
+                let matched = match &upd.selection {
+                    Some(expr) => eval_bool_expr(table, s, expr, params)?,
+                    None => true,
+                };
+                if matched {
+                    slots.push(s);
+                }
+            }
+            s += 1;
+        }
+        slots
+    };
+
+    let write_wal = !db.replaying && db.wal.mode != DurabilityMode::Memory;
+    let mut ret_rows: Vec<Row> = Vec::with_capacity(matching_slots.len());
+    let mut changed: usize = 0;
+
+    let mut i = 0;
+    while i < matching_slots.len() {
+        let slot = matching_slots[i];
+        let (old_row, new_vals, pk) = {
+            let table = db.table_ref(table_idx)?;
+            let orow = table.read_full_row(slot);
+            let mut nvs = Vec::with_capacity(assign_cols.len());
+            let mut a = 0;
+            while a < upd.assignments.len() {
+                let v = eval_value_expr(table, slot, &upd.assignments[a].value, params)?;
+                nvs.push(v);
+                a += 1;
+            }
+            (orow, nvs, table.store.slot_pk[slot])
+        };
+
+        let updated_row = {
+            let table = db.table_mut(table_idx)?;
+            table.index_remove_slot(slot);
+            let mut a = 0;
+            while a < assign_cols.len() {
+                table.write_value(assign_cols[a], slot, &new_vals[a]);
+                a += 1;
+            }
+            if let Err(e) = table.index_insert_slot(slot) {
+                let mut c = 0;
+                while c < old_row.len() {
+                    table.write_value(c, slot, &old_row[c]);
+                    c += 1;
+                }
+                let _ = table.index_insert_slot(slot);
+                return Err(e);
+            }
+            table.read_full_row(slot)
+        };
+
+        if db.in_txn {
+            db.undo_log.push(UndoEntry::UpdateRow {
+                table_name: table_name.clone(),
+                slot,
+                old_row,
+            });
+        }
+        if write_wal {
+            let payload = wal_codec::encode_update(&table_name, pk, &updated_row);
+            db.wal
+                .append(WalRecordKind::Update, &payload)
+                .map_err(|e| format!("wal append error: {:?}", e))?;
+        }
+        ret_rows.push(project_row(&updated_row, &ret_cols));
+        changed += 1;
+        i += 1;
+    }
+
+    if write_wal && !db.in_txn && changed > 0 {
+        db.wal
+            .commit()
+            .map_err(|e| format!("wal commit error: {:?}", e))?;
+    }
+
+    db.last_changes = changed;
+    Ok(QueryResult::Rows {
+        columns: ret_names,
+        rows: ret_rows,
+    })
+}
+
+pub fn exec_delete_returning(
+    db: &mut Database,
+    del: &DeleteStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let table_idx = db.find_table_idx(&del.table)?;
+    let (table_name, ret_names, ret_cols) = {
+        let table = db.table_ref(table_idx)?;
+        let (rnames, rcols) = returning_plan(table, &del.returning)?;
+        (table.schema.name.clone(), rnames, rcols)
+    };
+
+    let targets: Vec<(usize, i64, Row)> = {
+        let table = db.table_ref(table_idx)?;
+        let mut out = Vec::new();
+        let n = table.store.alive.len();
+        let mut s = 0;
+        while s < n {
+            if table.store.alive[s] != 0 {
+                let matched = match &del.selection {
+                    Some(expr) => eval_bool_expr(table, s, expr, params)?,
+                    None => true,
+                };
+                if matched {
+                    out.push((s, table.store.slot_pk[s], table.read_full_row(s)));
+                }
+            }
+            s += 1;
+        }
+        out
+    };
+
+    let write_wal = !db.replaying && db.wal.mode != DurabilityMode::Memory;
+    let mut ret_rows: Vec<Row> = Vec::with_capacity(targets.len());
+    let mut i = 0;
+    while i < targets.len() {
+        let (slot, pk, ref old_row) = targets[i];
+        ret_rows.push(project_row(old_row, &ret_cols));
+        {
+            let table = db.table_mut(table_idx)?;
+            table.index_remove_slot(slot);
+            table.store.delete_by_pk(pk);
+        }
+        if db.in_txn {
+            db.undo_log.push(UndoEntry::Delete {
+                table_name: table_name.clone(),
+                pk,
+                old_row: old_row.clone(),
+            });
+        }
+        if write_wal {
+            let payload = wal_codec::encode_delete(&table_name, pk);
+            db.wal
+                .append(WalRecordKind::Delete, &payload)
+                .map_err(|e| format!("wal append error: {:?}", e))?;
+        }
+        i += 1;
+    }
+
+    if write_wal && !db.in_txn && !targets.is_empty() {
+        db.wal
+            .commit()
+            .map_err(|e| format!("wal commit error: {:?}", e))?;
+    }
+
+    db.last_changes = targets.len();
+    Ok(QueryResult::Rows {
+        columns: ret_names,
+        rows: ret_rows,
+    })
+}
+

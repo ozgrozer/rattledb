@@ -547,6 +547,7 @@ pub fn eval_static_expr(expr: &Expr, params: &[ParamVal]) -> Result<Value, Strin
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
                 return Err(format!("missing parameter ?{}", idx + 1));
@@ -573,6 +574,7 @@ pub fn eval_value_expr(
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
                 return Err(format!("missing parameter ?{}", idx + 1));

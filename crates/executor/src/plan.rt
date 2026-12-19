@@ -68,12 +68,16 @@ pub enum Plan {
     CreateTable(CreateTableStmt),
     DropTable(DropTableStmt),
     AlterTable(AlterTableStmt),
+    RenameTable { old_name: String, new_name: String },
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
     Explain(Box<Plan>),
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Pragma {
         name: String,
         value: Option<String>,
@@ -84,6 +88,10 @@ pub enum Plan {
         col_map: Vec<usize>,
         values: Vec<Expr>,
     },
+    InsertExt(InsertStmt),
+    UpdateReturning(UpdateStmt),
+    DeleteReturning(DeleteStmt),
+    SelectSqliteMaster(SelectStmt),
     SelectPointPk {
         table_idx: usize,
         pk_src: IntSource,
@@ -255,6 +263,7 @@ pub fn bind_statement(
         Statement::CreateTable(c) => Ok(Plan::CreateTable(c)),
         Statement::DropTable(d) => Ok(Plan::DropTable(d)),
         Statement::AlterTable(a) => Ok(Plan::AlterTable(a)),
+        Statement::RenameTable { old_name, new_name } => Ok(Plan::RenameTable { old_name, new_name }),
         Statement::CreateIndex(ci) => Ok(Plan::CreateIndex(ci)),
         Statement::DropIndex(di) => Ok(Plan::DropIndex(di)),
         Statement::Explain(inner) => {
@@ -264,6 +273,9 @@ pub fn bind_statement(
         Statement::Begin => Ok(Plan::Begin),
         Statement::Commit => Ok(Plan::Commit),
         Statement::Rollback => Ok(Plan::Rollback),
+        Statement::Savepoint(s) => Ok(Plan::Savepoint(s)),
+        Statement::ReleaseSavepoint(s) => Ok(Plan::ReleaseSavepoint(s)),
+        Statement::RollbackToSavepoint(s) => Ok(Plan::RollbackToSavepoint(s)),
         Statement::Pragma { name, value } => Ok(Plan::Pragma { name, value }),
         Statement::Insert(ins) => bind_insert(tables, table_names, ins),
         Statement::Select(sel) => bind_select(tables, table_names, sel),
@@ -280,6 +292,15 @@ fn bind_insert(
     let table_idx = find_table_idx(table_names, &ins.table)?;
     let table = table_ref(tables, table_idx)?;
     let ncols = table.schema.columns.len();
+    let has_defaults = table.schema.columns.iter().any(|c| c.default_val.is_some() || c.autoincrement);
+    let has_ext = !ins.extra_rows.is_empty()
+        || ins.on_conflict.is_some()
+        || !ins.returning.is_empty()
+        || has_defaults
+        || ins.values.iter().any(|e| matches!(e, Expr::Default | Expr::CurrentTimestamp | Expr::Literal(sql_parser::Literal::Null)));
+    if has_ext {
+        return Ok(Plan::InsertExt(ins));
+    }
 
     let col_map = match ins.columns {
         Some(cols) => {
@@ -327,6 +348,9 @@ fn bind_select(
     table_names: &HashMap<String, usize>,
     sel: SelectStmt,
 ) -> Result<Plan, String> {
+    if sel.table.eq_ignore_ascii_case("sqlite_master") || sel.table.eq_ignore_ascii_case("sqlite_schema") {
+        return Ok(Plan::SelectSqliteMaster(sel));
+    }
     let table_idx = find_table_idx(table_names, &sel.table)?;
     let table = table_ref(tables, table_idx)?;
 
@@ -633,6 +657,9 @@ fn bind_update(
     table_names: &HashMap<String, usize>,
     upd: UpdateStmt,
 ) -> Result<Plan, String> {
+    if !upd.returning.is_empty() {
+        return Ok(Plan::UpdateReturning(upd));
+    }
     let table_idx = find_table_idx(table_names, &upd.table)?;
     let table = table_ref(tables, table_idx)?;
 
@@ -703,6 +730,9 @@ fn bind_delete(
     table_names: &HashMap<String, usize>,
     del: DeleteStmt,
 ) -> Result<Plan, String> {
+    if !del.returning.is_empty() {
+        return Ok(Plan::DeleteReturning(del));
+    }
     let table_idx = find_table_idx(table_names, &del.table)?;
     let table = table_ref(tables, table_idx)?;
 
@@ -848,18 +878,24 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
         Plan::DeleteBulkIntWhere { table_name, .. } | Plan::DeleteGeneral { table_name, .. } => {
             lines.push(format!("DELETE {} USING TABLE SCAN", table_name));
         }
-        Plan::Insert { table_name, .. } => {
-            lines.push(format!("INSERT INTO {}", table_name));
-        }
+        Plan::Insert { table_name, .. } => lines.push(format!("INSERT INTO {}", table_name)),
+        Plan::InsertExt(ins) => lines.push(format!("INSERT INTO {}", ins.table)),
+        Plan::UpdateReturning(upd) => lines.push(format!("UPDATE {} RETURNING", upd.table)),
+        Plan::DeleteReturning(del) => lines.push(format!("DELETE {} RETURNING", del.table)),
+        Plan::SelectSqliteMaster(_) => lines.push("SCAN sqlite_master".to_string()),
         Plan::CreateTable(c) => lines.push(format!("CREATE TABLE {}", c.name)),
         Plan::DropTable(d) => lines.push(format!("DROP TABLE {}", d.name)),
         Plan::AlterTable(a) => lines.push(format!("ALTER TABLE {} ADD COLUMN {}", a.table, a.column.name)),
+        Plan::RenameTable { old_name, new_name } => lines.push(format!("ALTER TABLE {} RENAME TO {}", old_name, new_name)),
         Plan::CreateIndex(ci) => lines.push(format!("CREATE INDEX {} ON {}({})", ci.name, ci.table, ci.column)),
         Plan::DropIndex(di) => lines.push(format!("DROP INDEX {}", di.name)),
         Plan::Explain(inner) => return explain_plan(tables, inner),
         Plan::Begin => lines.push("BEGIN TRANSACTION".to_string()),
         Plan::Commit => lines.push("COMMIT TRANSACTION".to_string()),
         Plan::Rollback => lines.push("ROLLBACK TRANSACTION".to_string()),
+        Plan::Savepoint(s) => lines.push(format!("SAVEPOINT {}", s)),
+        Plan::ReleaseSavepoint(s) => lines.push(format!("RELEASE SAVEPOINT {}", s)),
+        Plan::RollbackToSavepoint(s) => lines.push(format!("ROLLBACK TO SAVEPOINT {}", s)),
         Plan::Pragma { name, .. } => lines.push(format!("PRAGMA {}", name)),
     }
     let mut rows = Vec::with_capacity(lines.len());
