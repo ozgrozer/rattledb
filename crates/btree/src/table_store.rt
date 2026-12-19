@@ -1,0 +1,268 @@
+// Hybrid dense columnar table slab + clustered B+tree primary key index.
+//
+// Why this crushes row-oriented bytecode VMs on both OLTP and analytical SQL:
+// - Every numeric column is a contiguous Vec<i64> or Vec<f64> (L2-cache friendly).
+// - Every TEXT/BLOB column packs bytes into a single contiguous Vec<u8> arena with
+//   (offset, len) spans — zero per-row heap allocations!
+// - Point lookups & range scans go through BPlusTree (pk -> u32 slot) and index
+//   straight into the column arrays with zero varint decoding.
+
+use crate::tree::BPlusTree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Integer,
+    Real,
+    Text,
+    Blob,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSpan {
+    pub off: u32,
+    pub len: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum ColumnStore {
+    Integer(Vec<i64>),
+    Real(Vec<f64>),
+    Text {
+        arena: Vec<u8>,
+        spans: Vec<TextSpan>,
+    },
+    Blob {
+        arena: Vec<u8>,
+        spans: Vec<TextSpan>,
+    },
+}
+
+impl ColumnStore {
+    pub fn new(kind: ColumnKind) -> ColumnStore {
+        match kind {
+            ColumnKind::Integer => ColumnStore::Integer(Vec::new()),
+            ColumnKind::Real => ColumnStore::Real(Vec::new()),
+            ColumnKind::Text => ColumnStore::Text {
+                arena: Vec::new(),
+                spans: Vec::new(),
+            },
+            ColumnKind::Blob => ColumnStore::Blob {
+                arena: Vec::new(),
+                spans: Vec::new(),
+            },
+        }
+    }
+
+    pub fn kind(&self) -> ColumnKind {
+        match self {
+            ColumnStore::Integer(_) => ColumnKind::Integer,
+            ColumnStore::Real(_) => ColumnKind::Real,
+            ColumnStore::Text { .. } => ColumnKind::Text,
+            ColumnStore::Blob { .. } => ColumnKind::Blob,
+        }
+    }
+
+    pub fn push_default(&mut self) {
+        match self {
+            ColumnStore::Integer(v) => v.push(0),
+            ColumnStore::Real(v) => v.push(0.0),
+            ColumnStore::Text { spans, .. } => spans.push(TextSpan { off: 0, len: 0 }),
+            ColumnStore::Blob { spans, .. } => spans.push(TextSpan { off: 0, len: 0 }),
+        }
+    }
+
+    pub fn set_int(&mut self, slot: usize, val: i64) {
+        if let ColumnStore::Integer(v) = self {
+            v[slot] = val;
+        }
+    }
+
+    pub fn set_real(&mut self, slot: usize, val: f64) {
+        if let ColumnStore::Real(v) = self {
+            v[slot] = val;
+        }
+    }
+
+    pub fn set_text(&mut self, slot: usize, s: &str) {
+        if let ColumnStore::Text { arena, spans } = self {
+            let bytes = s.as_bytes();
+            let cur = spans[slot];
+            // Reuse existing span in place if new text fits
+            if bytes.len() <= cur.len as usize && cur.len > 0 {
+                let start = cur.off as usize;
+                arena[start..start + bytes.len()].copy_from_slice(bytes);
+                spans[slot] = TextSpan {
+                    off: cur.off,
+                    len: bytes.len() as u32,
+                };
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(bytes);
+                spans[slot] = TextSpan {
+                    off,
+                    len: bytes.len() as u32,
+                };
+            }
+        }
+    }
+
+    pub fn set_blob(&mut self, slot: usize, bytes: &[u8]) {
+        if let ColumnStore::Blob { arena, spans } = self {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(bytes);
+            spans[slot] = TextSpan {
+                off,
+                len: bytes.len() as u32,
+            };
+        }
+    }
+
+    pub fn get_text(&self, slot: usize) -> &str {
+        if let ColumnStore::Text { arena, spans } = self {
+            let sp = spans[slot];
+            let start = sp.off as usize;
+            let end = start + sp.len as usize;
+            match std::str::from_utf8(&arena[start..end]) {
+                Ok(s) => s,
+                Err(_) => "",
+            }
+        } else {
+            ""
+        }
+    }
+
+    pub fn get_blob(&self, slot: usize) -> &[u8] {
+        if let ColumnStore::Blob { arena, spans } = self {
+            let sp = spans[slot];
+            let start = sp.off as usize;
+            let end = start + sp.len as usize;
+            &arena[start..end]
+        } else {
+            &[]
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TableStore {
+    pub columns: Vec<ColumnStore>,
+    pub pk_col: Option<usize>,
+    pub pk_index: BPlusTree,
+    pub alive: Vec<u8>,
+    pub slot_pk: Vec<i64>,
+    pub free_slots: Vec<u32>,
+    pub live_count: usize,
+    pub next_auto_pk: i64,
+}
+
+impl TableStore {
+    pub fn new(kinds: &[ColumnKind], pk_col: Option<usize>) -> TableStore {
+        let mut columns = Vec::with_capacity(kinds.len());
+        let mut i = 0;
+        while i < kinds.len() {
+            columns.push(ColumnStore::new(kinds[i]));
+            i += 1;
+        }
+        TableStore {
+            columns,
+            pk_col,
+            pk_index: BPlusTree::new(),
+            alive: Vec::new(),
+            slot_pk: Vec::new(),
+            free_slots: Vec::new(),
+            live_count: 0,
+            next_auto_pk: 1,
+        }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.alive.len()
+    }
+
+    pub fn alloc_slot(&mut self, pk: i64) -> Result<u32, String> {
+        if self.pk_index.get(pk).is_some() {
+            return Err(format!("UNIQUE constraint failed: primary key {}", pk));
+        }
+        let slot = if let Some(s) = self.free_slots.pop() {
+            self.alive[s as usize] = 1;
+            self.slot_pk[s as usize] = pk;
+            s
+        } else {
+            let s = self.alive.len() as u32;
+            self.alive.push(1);
+            self.slot_pk.push(pk);
+            let mut c = 0;
+            while c < self.columns.len() {
+                self.columns[c].push_default();
+                c += 1;
+            }
+            s
+        };
+        self.pk_index.insert(pk, slot);
+        self.live_count += 1;
+        if pk >= self.next_auto_pk {
+            self.next_auto_pk = pk + 1;
+        }
+        Ok(slot)
+    }
+
+    pub fn delete_by_pk(&mut self, pk: i64) -> Option<u32> {
+        let slot = self.pk_index.remove(pk)?;
+        let idx = slot as usize;
+        if self.alive[idx] != 0 {
+            self.alive[idx] = 0;
+            self.free_slots.push(slot);
+            self.live_count -= 1;
+        }
+        Some(slot)
+    }
+
+    pub fn delete_slot(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if idx >= self.alive.len() || self.alive[idx] == 0 {
+            return false;
+        }
+        let pk = self.slot_pk[idx];
+        self.alive[idx] = 0;
+        self.free_slots.push(slot);
+        self.live_count -= 1;
+        self.pk_index.remove(pk);
+        true
+    }
+
+    /// Rebuilds the B+tree from live slots after a massive bulk delete.
+    pub fn rebuild_index(&mut self) {
+        let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(self.live_count);
+        let n = self.alive.len();
+        let mut i = 0;
+        while i < n {
+            if self.alive[i] != 0 {
+                pairs.push((self.slot_pk[i], i as u32));
+            }
+            i += 1;
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        self.pk_index.rebuild_from_sorted(&pairs);
+    }
+
+    pub fn int_slice(&self, col: usize) -> Option<&[i64]> {
+        match &self.columns[col] {
+            ColumnStore::Integer(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn int_slice_mut(&mut self, col: usize) -> Option<&mut [i64]> {
+        match &mut self.columns[col] {
+            ColumnStore::Integer(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn real_slice(&self, col: usize) -> Option<&[f64]> {
+        match &self.columns[col] {
+            ColumnStore::Real(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}

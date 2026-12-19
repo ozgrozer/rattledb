@@ -1,0 +1,397 @@
+// Cache-friendly arena-allocated B+tree mapping i64 primary keys to u32 row slots.
+//
+// Design choices for speed:
+// - Fanout 64: 100,000 keys fit in 3 levels (~2-3 cache lines per lookup).
+// - Contiguous leaf/internal arenas (u32 indices instead of Box pointers).
+// - Linked leaf chain (next_leaf) for zero-overhead range scans.
+// - Rightmost-leaf O(1) append fast path for monotonically increasing inserts.
+
+pub const NODE_CAP: usize = 64;
+const SPLIT_AT: usize = 32;
+pub const NONE_NODE: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+struct LeafNode {
+    keys: Vec<i64>,
+    vals: Vec<u32>,
+    next_leaf: u32,
+}
+
+impl LeafNode {
+    fn new() -> LeafNode {
+        LeafNode {
+            keys: Vec::with_capacity(NODE_CAP + 1),
+            vals: Vec::with_capacity(NODE_CAP + 1),
+            next_leaf: NONE_NODE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InternalNode {
+    keys: Vec<i64>,     // separator keys: children[i] has keys < keys[i], children[i+1] >= keys[i]
+    children: Vec<u32>, // indices into leaves (if child_is_leaf) or internals
+    child_is_leaf: bool,
+}
+
+impl InternalNode {
+    fn new(child_is_leaf: bool) -> InternalNode {
+        InternalNode {
+            keys: Vec::with_capacity(NODE_CAP + 1),
+            children: Vec::with_capacity(NODE_CAP + 2),
+            child_is_leaf,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BPlusTree {
+    leaves: Vec<LeafNode>,
+    internals: Vec<InternalNode>,
+    root: u32,
+    root_is_leaf: bool,
+    len: usize,
+    rightmost_leaf: u32,
+    max_key: i64,
+    has_max: bool,
+}
+
+impl BPlusTree {
+    pub fn new() -> BPlusTree {
+        let mut leaves = Vec::with_capacity(64);
+        leaves.push(LeafNode::new());
+        BPlusTree {
+            leaves,
+            internals: Vec::new(),
+            root: 0,
+            root_is_leaf: true,
+            len: 0,
+            rightmost_leaf: 0,
+            max_key: 0,
+            has_max: false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.leaves.clear();
+        self.internals.clear();
+        self.leaves.push(LeafNode::new());
+        self.root = 0;
+        self.root_is_leaf = true;
+        self.len = 0;
+        self.rightmost_leaf = 0;
+        self.max_key = 0;
+        self.has_max = false;
+    }
+
+    fn find_leaf(&self, key: i64) -> u32 {
+        if self.root_is_leaf {
+            return self.root;
+        }
+        let mut node_idx = self.root;
+        loop {
+            let node = &self.internals[node_idx as usize];
+            let pos = upper_bound(&node.keys, key);
+            let child = node.children[pos];
+            if node.child_is_leaf {
+                return child;
+            }
+            node_idx = child;
+        }
+    }
+
+    pub fn get(&self, key: i64) -> Option<u32> {
+        let leaf_idx = self.find_leaf(key);
+        let leaf = &self.leaves[leaf_idx as usize];
+        let pos = lower_bound(&leaf.keys, key);
+        if pos < leaf.keys.len() && leaf.keys[pos] == key {
+            Some(leaf.vals[pos])
+        } else {
+            None
+        }
+    }
+
+    /// Inserts (key, val). Returns Some(old_val) if key already existed (updating in place).
+    pub fn insert(&mut self, key: i64, val: u32) -> Option<u32> {
+        // Fast path: monotonic append to rightmost leaf when room remains
+        if self.has_max && key > self.max_key {
+            let ridx = self.rightmost_leaf as usize;
+            if self.leaves[ridx].keys.len() < NODE_CAP {
+                self.leaves[ridx].keys.push(key);
+                self.leaves[ridx].vals.push(val);
+                self.max_key = key;
+                self.len += 1;
+                return None;
+            }
+        }
+
+        if self.root_is_leaf {
+            let leaf_idx = self.root;
+            let split = self.insert_into_leaf(leaf_idx, key, val);
+            match split {
+                InsertLeafRes::Updated(old) => return Some(old),
+                InsertLeafRes::Inserted => {
+                    self.update_max(key);
+                    self.len += 1;
+                    return None;
+                }
+                InsertLeafRes::Split(sep, right_leaf) => {
+                    let mut new_root = InternalNode::new(true);
+                    new_root.keys.push(sep);
+                    new_root.children.push(leaf_idx);
+                    new_root.children.push(right_leaf);
+                    let new_root_idx = self.internals.len() as u32;
+                    self.internals.push(new_root);
+                    self.root = new_root_idx;
+                    self.root_is_leaf = false;
+                    self.rightmost_leaf = right_leaf;
+                    self.update_max(key);
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+
+        // Descend recording path of internal nodes
+        let mut path: Vec<u32> = Vec::with_capacity(8);
+        let mut node_idx = self.root;
+        let leaf_idx = loop {
+            path.push(node_idx);
+            let node = &self.internals[node_idx as usize];
+            let pos = upper_bound(&node.keys, key);
+            let child = node.children[pos];
+            if node.child_is_leaf {
+                break child;
+            }
+            node_idx = child;
+        };
+
+        let mut promoted: Option<(i64, u32)> = match self.insert_into_leaf(leaf_idx, key, val) {
+            InsertLeafRes::Updated(old) => return Some(old),
+            InsertLeafRes::Inserted => {
+                self.update_max(key);
+                self.len += 1;
+                return None;
+            }
+            InsertLeafRes::Split(sep, right_leaf) => {
+                if leaf_idx == self.rightmost_leaf {
+                    self.rightmost_leaf = right_leaf;
+                }
+                Some((sep, right_leaf))
+            }
+        };
+
+        self.update_max(key);
+        self.len += 1;
+
+        // Propagate splits up the internal path
+        while let Some((sep, right_child)) = promoted {
+            if let Some(parent_idx) = path.pop() {
+                promoted = self.insert_into_internal(parent_idx, sep, right_child);
+            } else {
+                let mut new_root = InternalNode::new(false);
+                new_root.keys.push(sep);
+                new_root.children.push(self.root);
+                new_root.children.push(right_child);
+                let new_root_idx = self.internals.len() as u32;
+                self.internals.push(new_root);
+                self.root = new_root_idx;
+                promoted = None;
+            }
+        }
+
+        None
+    }
+
+    fn update_max(&mut self, key: i64) {
+        if !self.has_max || key > self.max_key {
+            self.max_key = key;
+            self.has_max = true;
+        }
+    }
+
+    fn insert_into_leaf(&mut self, leaf_idx: u32, key: i64, val: u32) -> InsertLeafRes {
+        let leaf = &mut self.leaves[leaf_idx as usize];
+        let pos = lower_bound(&leaf.keys, key);
+        if pos < leaf.keys.len() && leaf.keys[pos] == key {
+            let old = leaf.vals[pos];
+            leaf.vals[pos] = val;
+            return InsertLeafRes::Updated(old);
+        }
+        leaf.keys.insert(pos, key);
+        leaf.vals.insert(pos, val);
+        if leaf.keys.len() <= NODE_CAP {
+            return InsertLeafRes::Inserted;
+        }
+
+        let mut right = LeafNode::new();
+        right.keys.extend_from_slice(&leaf.keys[SPLIT_AT..]);
+        right.vals.extend_from_slice(&leaf.vals[SPLIT_AT..]);
+        leaf.keys.truncate(SPLIT_AT);
+        leaf.vals.truncate(SPLIT_AT);
+
+        let sep = right.keys[0];
+        let old_next = leaf.next_leaf;
+        let right_idx = self.leaves.len() as u32;
+        right.next_leaf = old_next;
+        leaf.next_leaf = right_idx;
+        self.leaves.push(right);
+
+        InsertLeafRes::Split(sep, right_idx)
+    }
+
+    fn insert_into_internal(
+        &mut self,
+        node_idx: u32,
+        sep: i64,
+        right_child: u32,
+    ) -> Option<(i64, u32)> {
+        let node = &mut self.internals[node_idx as usize];
+        let pos = upper_bound(&node.keys, sep);
+        node.keys.insert(pos, sep);
+        node.children.insert(pos + 1, right_child);
+        if node.keys.len() <= NODE_CAP {
+            return None;
+        }
+
+        let child_is_leaf = node.child_is_leaf;
+        let mid = SPLIT_AT;
+        let promote_key = node.keys[mid];
+
+        let mut right = InternalNode::new(child_is_leaf);
+        right.keys.extend_from_slice(&node.keys[mid + 1..]);
+        right.children.extend_from_slice(&node.children[mid + 1..]);
+        node.keys.truncate(mid);
+        node.children.truncate(mid + 1);
+
+        let right_idx = self.internals.len() as u32;
+        self.internals.push(right);
+        Some((promote_key, right_idx))
+    }
+
+    pub fn remove(&mut self, key: i64) -> Option<u32> {
+        let leaf_idx = self.find_leaf(key);
+        let leaf = &mut self.leaves[leaf_idx as usize];
+        let pos = lower_bound(&leaf.keys, key);
+        if pos < leaf.keys.len() && leaf.keys[pos] == key {
+            leaf.keys.remove(pos);
+            let old = leaf.vals.remove(pos);
+            self.len -= 1;
+            if self.len == 0 {
+                self.has_max = false;
+            }
+            Some(old)
+        } else {
+            None
+        }
+    }
+
+    /// Collects all row slots with lo <= key <= hi in ascending key order.
+    pub fn range_slots(&self, lo: i64, hi: i64, out: &mut Vec<u32>) {
+        if lo > hi || self.len == 0 {
+            return;
+        }
+        let mut leaf_idx = self.find_leaf(lo);
+        let mut first = true;
+        while leaf_idx != NONE_NODE {
+            let leaf = &self.leaves[leaf_idx as usize];
+            let mut i = if first {
+                first = false;
+                lower_bound(&leaf.keys, lo)
+            } else {
+                0
+            };
+            let n = leaf.keys.len();
+            while i < n {
+                let k = leaf.keys[i];
+                if k > hi {
+                    return;
+                }
+                out.push(leaf.vals[i]);
+                i += 1;
+            }
+            leaf_idx = leaf.next_leaf;
+        }
+    }
+
+    /// Calls f(key, slot) for every entry with lo <= key <= hi in ascending key order.
+    pub fn range_each<F: FnMut(i64, u32)>(&self, lo: i64, hi: i64, mut f: F) {
+        if lo > hi || self.len == 0 {
+            return;
+        }
+        let mut leaf_idx = self.find_leaf(lo);
+        let mut first = true;
+        while leaf_idx != NONE_NODE {
+            let leaf = &self.leaves[leaf_idx as usize];
+            let mut i = if first {
+                first = false;
+                lower_bound(&leaf.keys, lo)
+            } else {
+                0
+            };
+            let n = leaf.keys.len();
+            while i < n {
+                let k = leaf.keys[i];
+                if k > hi {
+                    return;
+                }
+                f(k, leaf.vals[i]);
+                i += 1;
+            }
+            leaf_idx = leaf.next_leaf;
+        }
+    }
+
+    /// Fast O(N) rebuild from sorted (key, slot) pairs (used after massive bulk deletes).
+    pub fn rebuild_from_sorted(&mut self, pairs: &[(i64, u32)]) {
+        self.clear();
+        let mut i = 0;
+        while i < pairs.len() {
+            let (k, v) = pairs[i];
+            self.insert(k, v);
+            i += 1;
+        }
+    }
+}
+
+enum InsertLeafRes {
+    Inserted,
+    Updated(u32),
+    Split(i64, u32),
+}
+
+fn lower_bound(keys: &[i64], target: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = keys.len();
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if keys[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper_bound(keys: &[i64], target: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = keys.len();
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if keys[mid] <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
