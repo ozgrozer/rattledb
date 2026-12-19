@@ -38,3 +38,6 @@ dist/
 
 # Differential test build output (SQLite bridge binary)
 /tests/differential/.build/
+
+# Generated X comparison cards (bench/render_charts.mjs)
+/bench/charts/
