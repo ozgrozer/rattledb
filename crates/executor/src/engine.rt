@@ -199,6 +199,12 @@ impl Database {
         self.exec_prepared_params(&stmt, &[])
     }
 
+    pub fn exec_statement(&mut self, ast: Statement) -> Result<QueryResult, String> {
+        let plan = self.bind_statement(ast)?;
+        let stmt = PreparedStmt { plan };
+        self.exec_prepared_params(&stmt, &[])
+    }
+
     pub fn prepare(&self, sql: &str) -> Result<PreparedStmt, String> {
         let ast = parse_sql(sql).map_err(|e| format!("parse error at {}: {}", e.pos, e.message))?;
         let plan = self.bind_statement(ast)?;
