@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use sql_parser::{
-    AggFunc, BinOp, CreateTableStmt, DeleteStmt, DropTableStmt, Expr, InsertStmt, SelectItem,
-    SelectStmt, Statement, UpdateStmt,
+    AggFunc, AlterTableStmt, BinOp, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt,
+    DropTableStmt, Expr, InsertStmt, OrderBy, SelectItem, SelectStmt, Statement, UpdateStmt,
 };
-use crate::catalog::{ParamVal, Table};
+use crate::catalog::{ParamVal, QueryResult, Table, Value};
 use crate::eval::{
     match_bulk_int_update, match_col_int_between, match_col_int_cmp, match_int_source,
 };
@@ -54,6 +54,10 @@ pub struct BoundAgg {
 pub enum Plan {
     CreateTable(CreateTableStmt),
     DropTable(DropTableStmt),
+    AlterTable(AlterTableStmt),
+    CreateIndex(CreateIndexStmt),
+    DropIndex(DropIndexStmt),
+    Explain(Box<Plan>),
     Begin,
     Commit,
     Rollback,
@@ -108,6 +112,8 @@ pub enum Plan {
         selection: Option<Expr>,
         order_by: Option<(usize, bool)>,
         limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
     },
     UpdatePointPkInt {
         table_idx: usize,
@@ -177,6 +183,13 @@ pub fn bind_statement(
     match stmt {
         Statement::CreateTable(c) => Ok(Plan::CreateTable(c)),
         Statement::DropTable(d) => Ok(Plan::DropTable(d)),
+        Statement::AlterTable(a) => Ok(Plan::AlterTable(a)),
+        Statement::CreateIndex(ci) => Ok(Plan::CreateIndex(ci)),
+        Statement::DropIndex(di) => Ok(Plan::DropIndex(di)),
+        Statement::Explain(inner) => {
+            let p = bind_statement(tables, table_names, *inner)?;
+            Ok(Plan::Explain(Box::new(p)))
+        }
         Statement::Begin => Ok(Plan::Begin),
         Statement::Commit => Ok(Plan::Commit),
         Statement::Rollback => Ok(Plan::Rollback),
@@ -261,7 +274,7 @@ fn bind_select(
         let mut j = 0;
         while j < sel.items.len() {
             match &sel.items[j] {
-                SelectItem::Aggregate { func, col } => {
+                SelectItem::Aggregate { func, table: _, col } => {
                     let col_idx = match col {
                         Some(c) => Some(
                             table
@@ -306,11 +319,27 @@ fn bind_select(
                     c += 1;
                 }
             }
+            SelectItem::TableWildcard(_) => {
+                let mut c = 0;
+                while c < table.schema.columns.len() {
+                    proj_cols.push(c);
+                    col_names.push(table.schema.columns[c].name.clone());
+                    c += 1;
+                }
+            }
             SelectItem::Column(name) => {
                 let ci = table
                     .schema
                     .col_index(name)
                     .ok_or_else(|| format!("no such column: {}", name))?;
+                proj_cols.push(ci);
+                col_names.push(table.schema.columns[ci].name.clone());
+            }
+            SelectItem::QualifiedColumn { column, .. } => {
+                let ci = table
+                    .schema
+                    .col_index(column)
+                    .ok_or_else(|| format!("no such column: {}", column))?;
                 proj_cols.push(ci);
                 col_names.push(table.schema.columns[ci].name.clone());
             }
@@ -320,7 +349,7 @@ fn bind_select(
     }
 
     let order_bound: Option<(usize, bool)> = match sel.order_by {
-        Some(OrderBy { column, desc }) => {
+        Some(OrderBy { table: _, column, desc }) => {
             let ci = table
                 .schema
                 .col_index(&column)
@@ -330,8 +359,8 @@ fn bind_select(
         None => None,
     };
 
-    // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE
-    if sel.selection.is_none() {
+    // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE/DISTINCT/OFFSET
+    if sel.selection.is_none() && !sel.distinct && sel.offset.is_none() {
         if let (Some((ocol, desc)), Some(limit)) = (order_bound, sel.limit) {
             if table.store.int_slice(ocol).is_some() && limit > 0 && limit <= 1024 {
                 return Ok(Plan::SelectTopKInt {
@@ -346,8 +375,8 @@ fn bind_select(
         }
     }
 
-    // Fast paths when no ORDER BY / LIMIT
-    if order_bound.is_none() && sel.limit.is_none() {
+    // Fast paths when no ORDER BY / LIMIT / OFFSET / DISTINCT
+    if order_bound.is_none() && sel.limit.is_none() && sel.offset.is_none() && !sel.distinct {
         if let Some(ref expr) = sel.selection {
             // Fast path 2: WHERE pk = ? / const
             if let Some(pk_col) = table.schema.pk_col {
@@ -397,6 +426,8 @@ fn bind_select(
         selection: sel.selection,
         order_by: order_bound,
         limit: sel.limit,
+        offset: sel.offset,
+        distinct: sel.distinct,
     })
 }
 
@@ -512,3 +543,76 @@ fn bind_delete(
 
 /// Streaming zero-allocation query drain: returns (rows_seen, sum_of_col0_i64).
 /// Mirrors sqlite3_step + sqlite3_column_int64(s, 0) in bench/sqlite_bench.c.
+
+pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
+    let mut lines: Vec<String> = Vec::new();
+    match plan {
+        Plan::SelectPointPk { table_idx, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SEARCH {} USING PRIMARY KEY (pk=?)", tname));
+        }
+        Plan::SelectRangePk { table_idx, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SEARCH {} USING PRIMARY KEY RANGE (pk BETWEEN ? AND ?)", tname));
+        }
+        Plan::SelectIntFilter { table_idx, filter_col, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            let cname = table_ref(tables, *table_idx).map(|t| t.schema.columns[*filter_col].name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN {} USING COLUMNAR INT FILTER ({})", tname, cname));
+        }
+        Plan::SelectTopKInt { table_idx, order_col, limit, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            let cname = table_ref(tables, *table_idx).map(|t| t.schema.columns[*order_col].name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN {} USING TOP-K ({} LIMIT {})", tname, cname, limit));
+        }
+        Plan::SelectAggregate { table_idx, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("AGGREGATE SCAN {}", tname));
+        }
+        Plan::SelectFullScan { table_idx, order_by, distinct, .. } => {
+            let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN {}", tname));
+            if order_by.is_some() {
+                lines.push("USE TEMP B-TREE FOR ORDER BY".to_string());
+            }
+            if *distinct {
+                lines.push("DEDUPLICATE DISTINCT ROWS".to_string());
+            }
+        }
+        Plan::UpdatePointPkInt { table_name, .. } => {
+            lines.push(format!("UPDATE {} USING PRIMARY KEY", table_name));
+        }
+        Plan::UpdateBulkIntWhere { table_name, .. } | Plan::UpdateGeneral { table_name, .. } => {
+            lines.push(format!("UPDATE {} USING TABLE SCAN", table_name));
+        }
+        Plan::DeletePointPk { table_name, .. } => {
+            lines.push(format!("DELETE {} USING PRIMARY KEY", table_name));
+        }
+        Plan::DeleteBulkIntWhere { table_name, .. } | Plan::DeleteGeneral { table_name, .. } => {
+            lines.push(format!("DELETE {} USING TABLE SCAN", table_name));
+        }
+        Plan::Insert { table_name, .. } => {
+            lines.push(format!("INSERT INTO {}", table_name));
+        }
+        Plan::CreateTable(c) => lines.push(format!("CREATE TABLE {}", c.name)),
+        Plan::DropTable(d) => lines.push(format!("DROP TABLE {}", d.name)),
+        Plan::AlterTable(a) => lines.push(format!("ALTER TABLE {} ADD COLUMN {}", a.table, a.column.name)),
+        Plan::CreateIndex(ci) => lines.push(format!("CREATE INDEX {} ON {}({})", ci.name, ci.table, ci.column)),
+        Plan::DropIndex(di) => lines.push(format!("DROP INDEX {}", di.name)),
+        Plan::Explain(inner) => return explain_plan(tables, inner),
+        Plan::Begin => lines.push("BEGIN TRANSACTION".to_string()),
+        Plan::Commit => lines.push("COMMIT TRANSACTION".to_string()),
+        Plan::Rollback => lines.push("ROLLBACK TRANSACTION".to_string()),
+        Plan::Pragma { name, .. } => lines.push(format!("PRAGMA {}", name)),
+    }
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        rows.push(vec![Value::Integer(i as i64), Value::Text(lines[i].clone())]);
+        i += 1;
+    }
+    QueryResult::Rows {
+        columns: vec!["id".to_string(), "detail".to_string()],
+        rows,
+    }
+}

@@ -1,7 +1,7 @@
 // Direct specialized SQL query executor (no bytecode VM overhead).
 
 use std::collections::HashMap;
-use sql_parser::{CreateTableStmt, DropTableStmt, Expr, Statement, parse_sql};
+use sql_parser::{AlterTableStmt, CreateTableStmt, DropTableStmt, Expr, Statement, parse_sql};
 use storage::{
     DurabilityMode, Pager, Wal, WalRecordKind, write_i64_le, write_u32_le,
 };
@@ -10,7 +10,7 @@ use crate::eval::{
     eval_bool_expr, eval_int_cmp, eval_static_expr, eval_value_expr, exec_drain_select_plan,
     exec_select_plan, is_select_plan,
 };
-use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement};
+use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement, explain_plan};
 
 pub struct Database {
     pub tables: Vec<Option<Table>>,
@@ -116,6 +116,10 @@ impl Database {
         match &stmt.plan {
             Plan::CreateTable(c) => self.exec_create_table(c),
             Plan::DropTable(d) => self.exec_drop_table(d),
+            Plan::AlterTable(a) => self.exec_alter_table(a),
+            Plan::CreateIndex(_) => Err("CREATE INDEX not yet wired".to_string()),
+            Plan::DropIndex(_) => Err("DROP INDEX not yet wired".to_string()),
+            Plan::Explain(inner) => Ok(explain_plan(&self.tables, inner)),
             Plan::Begin => {
                 self.in_txn = true;
                 self.undo_log.clear();
@@ -629,6 +633,14 @@ impl Database {
         }
     }
 
+    fn exec_alter_table(&mut self, a: &AlterTableStmt) -> Result<QueryResult, String> {
+        let tidx = self.find_table_idx(&a.table)?;
+        let table = self.table_mut(tidx)?;
+        table.add_column(a.column.clone())?;
+        self.last_changes = 0;
+        Ok(QueryResult::Ok)
+    }
+
     fn exec_insert(
         &mut self,
         table_idx: usize,
@@ -669,10 +681,12 @@ impl Database {
         {
             let table = self.table_mut(table_idx)?;
             let slot = table.store.alloc_slot(pk)? as usize;
-
+            let ncols = table.schema.columns.len();
+            let mut provided = vec![false; ncols];
             let mut i = 0;
             while i < col_map.len() {
                 let ci = col_map[i];
+                provided[ci] = true;
                 match &values[i] {
                     Expr::Param(pidx) => {
                         if *pidx >= params.len() {
@@ -698,7 +712,7 @@ impl Database {
                                     self.wal_scratch[off + 4..off + 4 + b.len()].copy_from_slice(b);
                                 }
                             }
-                            ParamVal::Null => {}
+                            ParamVal::Null => table.store.set_null(ci, slot, true),
                         }
                     }
                     Expr::Literal(Literal::Integer(v)) => {

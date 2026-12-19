@@ -146,6 +146,7 @@ impl ColumnStore {
 #[derive(Debug, Clone)]
 pub struct TableStore {
     pub columns: Vec<ColumnStore>,
+    pub nulls: Vec<Vec<u8>>,
     pub pk_col: Option<usize>,
     pub pk_index: BPlusTree,
     pub alive: Vec<u8>,
@@ -158,13 +159,16 @@ pub struct TableStore {
 impl TableStore {
     pub fn new(kinds: &[ColumnKind], pk_col: Option<usize>) -> TableStore {
         let mut columns = Vec::with_capacity(kinds.len());
+        let mut nulls = Vec::with_capacity(kinds.len());
         let mut i = 0;
         while i < kinds.len() {
             columns.push(ColumnStore::new(kinds[i]));
+            nulls.push(Vec::new());
             i += 1;
         }
         TableStore {
             columns,
+            nulls,
             pk_col,
             pk_index: BPlusTree::new(),
             alive: Vec::new(),
@@ -179,13 +183,39 @@ impl TableStore {
         self.alive.len()
     }
 
+    pub fn is_null(&self, col: usize, slot: usize) -> bool {
+        self.nulls[col][slot] != 0
+    }
+
+    pub fn set_null(&mut self, col: usize, slot: usize, is_null: bool) {
+        self.nulls[col][slot] = if is_null { 1 } else { 0 };
+    }
+
+    pub fn add_column(&mut self, kind: ColumnKind) {
+        let n = self.alive.len();
+        let mut col = ColumnStore::new(kind);
+        let mut i = 0;
+        while i < n {
+            col.push_default();
+            i += 1;
+        }
+        self.columns.push(col);
+        self.nulls.push(vec![1u8; n]);
+    }
+
     pub fn alloc_slot(&mut self, pk: i64) -> Result<u32, String> {
         if self.pk_index.get(pk).is_some() {
             return Err(format!("UNIQUE constraint failed: primary key {}", pk));
         }
         let slot = if let Some(s) = self.free_slots.pop() {
-            self.alive[s as usize] = 1;
-            self.slot_pk[s as usize] = pk;
+            let idx = s as usize;
+            self.alive[idx] = 1;
+            self.slot_pk[idx] = pk;
+            let mut c = 0;
+            while c < self.nulls.len() {
+                self.nulls[c][idx] = 0;
+                c += 1;
+            }
             s
         } else {
             let s = self.alive.len() as u32;
@@ -194,6 +224,7 @@ impl TableStore {
             let mut c = 0;
             while c < self.columns.len() {
                 self.columns[c].push_default();
+                self.nulls[c].push(0);
                 c += 1;
             }
             s

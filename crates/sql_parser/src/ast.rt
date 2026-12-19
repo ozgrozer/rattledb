@@ -40,10 +40,24 @@ pub enum BinOp {
     Div,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    CountAll,
+    CountCol,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
     Column(String),
+    QualifiedColumn {
+        table: String,
+        column: String,
+    },
     Param(usize),
     UnaryNeg(Box<Expr>),
     Not(Box<Expr>),
@@ -57,30 +71,60 @@ pub enum Expr {
         low: Box<Expr>,
         high: Box<Expr>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggFunc {
-    CountAll,
-    CountCol,
-    Sum,
-    Avg,
-    Min,
-    Max,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SelectItem {
-    Wildcard,
-    Column(String),
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+    },
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
     Aggregate {
         func: AggFunc,
+        table: Option<String>,
         col: Option<String>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Wildcard,
+    TableWildcard(String),
+    Column(String),
+    QualifiedColumn {
+        table: String,
+        column: String,
+    },
+    Aggregate {
+        func: AggFunc,
+        table: Option<String>,
+        col: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinClause {
+    pub kind: JoinKind,
+    pub table: String,
+    pub alias: Option<String>,
+    pub on: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderBy {
+    pub table: Option<String>,
     pub column: String,
     pub desc: bool,
 }
@@ -105,6 +149,27 @@ pub struct DropTableStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AlterTableStmt {
+    pub table: String,
+    pub column: ColumnDef,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexStmt {
+    pub name: String,
+    pub table: String,
+    pub column: String,
+    pub unique: bool,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropIndexStmt {
+    pub name: String,
+    pub if_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: String,
     pub columns: Option<Vec<String>>,
@@ -113,11 +178,17 @@ pub struct InsertStmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub table: String,
+    pub table_alias: Option<String>,
+    pub joins: Vec<JoinClause>,
     pub selection: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
     pub order_by: Option<OrderBy>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +208,10 @@ pub struct DeleteStmt {
 pub enum Statement {
     CreateTable(CreateTableStmt),
     DropTable(DropTableStmt),
+    AlterTable(AlterTableStmt),
+    CreateIndex(CreateIndexStmt),
+    DropIndex(DropIndexStmt),
+    Explain(Box<Statement>),
     Insert(InsertStmt),
     Select(SelectStmt),
     Update(UpdateStmt),

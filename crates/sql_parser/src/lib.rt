@@ -8,8 +8,9 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    AggFunc, Assignment, BinOp, ColumnDef, CreateTableStmt, DataType, DeleteStmt, DropTableStmt,
-    Expr, InsertStmt, Literal, OrderBy, ParseError, SelectItem, SelectStmt, Statement, UpdateStmt,
+    AggFunc, AlterTableStmt, Assignment, BinOp, ColumnDef, CreateIndexStmt, CreateTableStmt,
+    DataType, DeleteStmt, DropIndexStmt, DropTableStmt, Expr, InsertStmt, JoinClause, JoinKind,
+    Literal, OrderBy, ParseError, SelectItem, SelectStmt, Statement, UpdateStmt,
 };
 pub use lexer::{Token, TokenKind, tokenize};
 pub use parser::{Parser, parse_script, parse_sql};

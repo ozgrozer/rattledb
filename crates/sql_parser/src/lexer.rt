@@ -8,6 +8,13 @@ pub enum TokenKind {
     Create,
     Drop,
     Table,
+    Alter,
+    Add,
+    Column,
+    Index,
+    Unique,
+    On,
+    Explain,
     If,
     Not,
     Exists,
@@ -22,16 +29,28 @@ pub enum TokenKind {
     Into,
     Values,
     Select,
+    Distinct,
     From,
+    As,
+    Join,
+    Inner,
+    Left,
+    Outer,
     Where,
     And,
     Or,
     Between,
+    In,
+    Like,
+    Is,
+    Group,
+    Having,
     Order,
     By,
     Asc,
     Desc,
     Limit,
+    Offset,
     Update,
     Set,
     Delete,
@@ -56,6 +75,7 @@ pub enum TokenKind {
     LParen,
     RParen,
     Comma,
+    Dot,
     Semicolon,
     Star,
     Question,
@@ -105,6 +125,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             b'(' => { tokens.push(Token { kind: TokenKind::LParen, pos: start }); i += 1; }
             b')' => { tokens.push(Token { kind: TokenKind::RParen, pos: start }); i += 1; }
             b',' => { tokens.push(Token { kind: TokenKind::Comma, pos: start }); i += 1; }
+            b'.' => { tokens.push(Token { kind: TokenKind::Dot, pos: start }); i += 1; }
             b';' => { tokens.push(Token { kind: TokenKind::Semicolon, pos: start }); i += 1; }
             b'*' => { tokens.push(Token { kind: TokenKind::Star, pos: start }); i += 1; }
             b'?' => { tokens.push(Token { kind: TokenKind::Question, pos: start }); i += 1; }
@@ -167,31 +188,31 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             }
             b'0'..=b'9' => {
                 let mut is_float = false;
-                while i < len && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1] >= b'0' && bytes[i + 1] <= b'9' {
+                if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
                     is_float = true;
                     i += 1;
-                    while i < len && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                    while i < len && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
                 }
                 let slice = &input[start..i];
                 if is_float {
-                    match slice.parse::<f64>() {
-                        Ok(v) => tokens.push(Token { kind: TokenKind::FloatLit(v), pos: start }),
-                        Err(_) => return Err(ParseError::new(start, format!("invalid float literal: {}", slice))),
-                    }
+                    let v = slice
+                        .parse::<f64>()
+                        .map_err(|_| ParseError::new(start, "invalid float literal".to_string()))?;
+                    tokens.push(Token { kind: TokenKind::FloatLit(v), pos: start });
                 } else {
-                    match slice.parse::<i64>() {
-                        Ok(v) => tokens.push(Token { kind: TokenKind::IntLit(v), pos: start }),
-                        Err(_) => return Err(ParseError::new(start, format!("invalid integer literal: {}", slice))),
-                    }
+                    let v = slice
+                        .parse::<i64>()
+                        .map_err(|_| ParseError::new(start, "invalid integer literal".to_string()))?;
+                    tokens.push(Token { kind: TokenKind::IntLit(v), pos: start });
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                while i < len && is_ident_cont(bytes[i]) {
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let word = &input[start..i];
@@ -199,7 +220,10 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 tokens.push(Token { kind, pos: start });
             }
             _ => {
-                return Err(ParseError::new(start, format!("unexpected character '{}'", b as char)));
+                return Err(ParseError::new(
+                    start,
+                    format!("unexpected character '{}'", b as char),
+                ));
             }
         }
     }
@@ -208,26 +232,26 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
     Ok(tokens)
 }
 
-fn is_ident_cont(b: u8) -> bool {
-    (b >= b'a' && b <= b'z')
-        || (b >= b'A' && b <= b'Z')
-        || (b >= b'0' && b <= b'9')
-        || b == b'_'
-}
-
 fn keyword_or_ident(word: &str) -> TokenKind {
     let upper = word.to_ascii_uppercase();
     match upper.as_str() {
         "CREATE" => TokenKind::Create,
         "DROP" => TokenKind::Drop,
         "TABLE" => TokenKind::Table,
+        "ALTER" => TokenKind::Alter,
+        "ADD" => TokenKind::Add,
+        "COLUMN" => TokenKind::Column,
+        "INDEX" => TokenKind::Index,
+        "UNIQUE" => TokenKind::Unique,
+        "ON" => TokenKind::On,
+        "EXPLAIN" => TokenKind::Explain,
         "IF" => TokenKind::If,
         "NOT" => TokenKind::Not,
         "EXISTS" => TokenKind::Exists,
         "PRIMARY" => TokenKind::Primary,
         "KEY" => TokenKind::Key,
         "NULL" => TokenKind::Null,
-        "INTEGER" | "INT" | "BIGINT" => TokenKind::Integer,
+        "INTEGER" | "INT" => TokenKind::Integer,
         "REAL" | "FLOAT" | "DOUBLE" => TokenKind::Real,
         "TEXT" | "VARCHAR" => TokenKind::Text,
         "BLOB" => TokenKind::Blob,
@@ -235,16 +259,28 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "INTO" => TokenKind::Into,
         "VALUES" => TokenKind::Values,
         "SELECT" => TokenKind::Select,
+        "DISTINCT" => TokenKind::Distinct,
         "FROM" => TokenKind::From,
+        "AS" => TokenKind::As,
+        "JOIN" => TokenKind::Join,
+        "INNER" => TokenKind::Inner,
+        "LEFT" => TokenKind::Left,
+        "OUTER" => TokenKind::Outer,
         "WHERE" => TokenKind::Where,
         "AND" => TokenKind::And,
         "OR" => TokenKind::Or,
         "BETWEEN" => TokenKind::Between,
+        "IN" => TokenKind::In,
+        "LIKE" => TokenKind::Like,
+        "IS" => TokenKind::Is,
+        "GROUP" => TokenKind::Group,
+        "HAVING" => TokenKind::Having,
         "ORDER" => TokenKind::Order,
         "BY" => TokenKind::By,
         "ASC" => TokenKind::Asc,
         "DESC" => TokenKind::Desc,
         "LIMIT" => TokenKind::Limit,
+        "OFFSET" => TokenKind::Offset,
         "UPDATE" => TokenKind::Update,
         "SET" => TokenKind::Set,
         "DELETE" => TokenKind::Delete,

@@ -171,6 +171,9 @@ impl Table {
     }
 
     pub fn read_value(&self, col: usize, slot: usize) -> Value {
+        if self.store.is_null(col, slot) {
+            return Value::Null;
+        }
         match &self.store.columns[col] {
             btree::ColumnStore::Integer(v) => Value::Integer(v[slot]),
             btree::ColumnStore::Real(v) => Value::Real(v[slot]),
@@ -206,12 +209,39 @@ impl Table {
 
     pub fn write_value(&mut self, col: usize, slot: usize, val: &Value) {
         match val {
-            Value::Integer(v) => self.store.columns[col].set_int(slot, *v),
-            Value::Real(v) => self.store.columns[col].set_real(slot, *v),
-            Value::Text(s) => self.store.columns[col].set_text(slot, s.as_str()),
-            Value::Blob(b) => self.store.columns[col].set_blob(slot, b.as_slice()),
-            Value::Null => {}
+            Value::Null => self.store.set_null(col, slot, true),
+            Value::Integer(v) => {
+                self.store.set_null(col, slot, false);
+                self.store.columns[col].set_int(slot, *v);
+            }
+            Value::Real(v) => {
+                self.store.set_null(col, slot, false);
+                self.store.columns[col].set_real(slot, *v);
+            }
+            Value::Text(s) => {
+                self.store.set_null(col, slot, false);
+                self.store.columns[col].set_text(slot, s.as_str());
+            }
+            Value::Blob(b) => {
+                self.store.set_null(col, slot, false);
+                self.store.columns[col].set_blob(slot, b.as_slice());
+            }
         }
+    }
+
+    pub fn add_column(&mut self, col_def: ColumnDef) -> Result<(), String> {
+        if self.schema.col_index(&col_def.name).is_some() {
+            return Err(format!("duplicate column name: {}", col_def.name));
+        }
+        let kind = match col_def.data_type {
+            DataType::Integer => ColumnKind::Integer,
+            DataType::Real => ColumnKind::Real,
+            DataType::Text => ColumnKind::Text,
+            DataType::Blob => ColumnKind::Blob,
+        };
+        self.schema.columns.push(col_def);
+        self.store.add_column(kind);
+        Ok(())
     }
 }
 

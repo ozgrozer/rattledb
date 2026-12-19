@@ -366,8 +366,20 @@ pub fn run_aggregate(
         while a < aggs.len() {
             let agg = &aggs[a];
             match agg.func {
-                AggFunc::CountAll | AggFunc::CountCol => {
+                AggFunc::CountAll => {
                     out.push(Value::Integer(table.store.live_count as i64));
+                }
+                AggFunc::CountCol => {
+                    let col = agg.col.unwrap();
+                    let mut cnt: i64 = 0;
+                    let mut s = 0;
+                    while s < n {
+                        if alive[s] != 0 && !table.store.is_null(col, s) {
+                            cnt += 1;
+                        }
+                        s += 1;
+                    }
+                    out.push(Value::Integer(cnt));
                 }
                 AggFunc::Sum => {
                     let col = agg.col.unwrap();
@@ -760,6 +772,13 @@ pub fn eval_value_expr(
                 .ok_or_else(|| format!("no such column: {}", name))?;
             Ok(table.read_value(ci, slot))
         }
+        Expr::QualifiedColumn { column, .. } => {
+            let ci = table
+                .schema
+                .col_index(column)
+                .ok_or_else(|| format!("no such column: {}", column))?;
+            Ok(table.read_value(ci, slot))
+        }
         Expr::UnaryNeg(inner) => match eval_value_expr(table, slot, inner, params)? {
             Value::Integer(v) => Ok(Value::Integer(-v)),
             Value::Real(v) => Ok(Value::Real(-v)),
@@ -803,10 +822,46 @@ pub fn eval_bool_expr(
 ) -> Result<bool, String> {
     match expr {
         Expr::Not(inner) => Ok(!eval_bool_expr(table, slot, inner, params)?),
+        Expr::IsNull { expr, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let is_n = matches!(v, Value::Null);
+            Ok(if *negated { !is_n } else { is_n })
+        }
+        Expr::InList { expr, list, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(false);
+            }
+            let mut found = false;
+            let mut i = 0;
+            while i < list.len() {
+                let item = eval_value_expr(table, slot, &list[i], params)?;
+                if !matches!(item, Value::Null) && cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            Ok(if *negated { !found } else { found })
+        }
+        Expr::Like { expr, pattern, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let p = eval_value_expr(table, slot, pattern, params)?;
+            match (v, p) {
+                (Value::Text(s), Value::Text(pat)) => {
+                    let matched = like_match(&s, &pat);
+                    Ok(if *negated { !matched } else { matched })
+                }
+                _ => Ok(false),
+            }
+        }
         Expr::Between { expr, low, high } => {
             let v = eval_value_expr(table, slot, expr, params)?;
             let lo = eval_value_expr(table, slot, low, params)?;
             let hi = eval_value_expr(table, slot, high, params)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(false);
+            }
             Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
                 && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
         }
@@ -818,6 +873,9 @@ pub fn eval_bool_expr(
             _ => {
                 let lv = eval_value_expr(table, slot, left, params)?;
                 let rv = eval_value_expr(table, slot, right, params)?;
+                if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                    return Ok(false);
+                }
                 let ord = cmp_values(&lv, &rv);
                 Ok(match op {
                     BinOp::Eq => ord == std::cmp::Ordering::Equal,
@@ -837,8 +895,78 @@ pub fn eval_bool_expr(
     }
 }
 
+/// Standard SQL LIKE matcher supporting '%' (0+ chars) and '_' (1 char).
+pub fn like_match(text: &str, pattern: &str) -> bool {
+    let tb = text.as_bytes();
+    let pb = pattern.as_bytes();
+    let mut ti: usize = 0;
+    let mut pi: usize = 0;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == b'_' || pb[pi] == tb[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == b'%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'%' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+pub fn deduplicate_rows(rows: Vec<Row>) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let mut seen = false;
+        let mut j = 0;
+        while j < out.len() {
+            if out[j] == rows[i] {
+                seen = true;
+                break;
+            }
+            j += 1;
+        }
+        if !seen {
+            out.push(rows[i].clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn apply_offset_limit(rows: Vec<Row>, offset: Option<usize>, limit: Option<usize>) -> Vec<Row> {
+    let start = match offset {
+        Some(off) => if off < rows.len() { off } else { rows.len() },
+        None => 0,
+    };
+    let end = match limit {
+        Some(lim) => {
+            let e = start.saturating_add(lim);
+            if e < rows.len() { e } else { rows.len() }
+        }
+        None => rows.len(),
+    };
+    rows[start..end].to_vec()
+}
+
 pub fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         (Value::Real(x), Value::Real(y)) => {
             if x < y { std::cmp::Ordering::Less }
