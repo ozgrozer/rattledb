@@ -1,0 +1,7 @@
+#![targets("x86_64-linux")]
+
+// btree: cache-aligned B+tree over 4 KiB pages keyed by INTEGER PRIMARY KEY
+// (rowid), point lookup, range scan cursors, insert/update/delete with splits.
+// See docs/architecture.md. Skeleton: to be implemented.
+
+pub const PAGE_SIZE: usize = storage::PAGE_SIZE;

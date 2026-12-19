@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "executor",
+    deps = [
+        "//crates/sql_parser",
+        "//crates/storage",
+        "//crates/btree",
+        "@rattle//library/std",
+    ],
+)

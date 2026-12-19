@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Proved build of the CLI (checks proofs of every crate below it).
+rattle_binary(
+    name = "rattledb",
+    deps = [
+        "//crates/cli",
+        "@rattle//library/std",
+    ],
+)
+
+# Fast development/benchmark build: O3, whole program, no proof checking.
+# Use while tuning; switch back to //:rattledb once the design is stable.
+rattle_binary(
+    name = "rattledb_fast",
+    deps = [
+        "//crates/cli",
+        "@rattle//library/std",
+    ],
+    proved = False,
+    o3 = True,
+    whole_program = True,
+)

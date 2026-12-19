@@ -1,0 +1,7 @@
+#![targets("x86_64-linux")]
+
+// storage: 4 KiB page format, buffer pool over pread64/pwrite64, heap row
+// (slotted-page) layout, write-ahead log + fdatasync, database file header.
+// See docs/architecture.md. Skeleton: to be implemented.
+
+pub const PAGE_SIZE: usize = 4096;

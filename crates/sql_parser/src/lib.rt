@@ -1,0 +1,11 @@
+#![targets("x86_64-linux")]
+
+// sql_parser: tokenizer + recursive-descent parser for the SQL subset
+// (CREATE TABLE, INSERT, SELECT, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK).
+// Produces an AST; see docs/architecture.md. Skeleton: to be implemented.
+
+pub enum Statement {
+    Begin,
+    Commit,
+    Rollback,
+}

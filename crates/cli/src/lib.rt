@@ -1,0 +1,8 @@
+#![targets("x86_64-linux")]
+
+// cli: REPL / script runner and the in-process benchmark driver hooks that
+// mirror bench/sqlite_bench.c. Skeleton: to be implemented.
+
+pub fn page_size() -> usize {
+    executor::page_size()
+}

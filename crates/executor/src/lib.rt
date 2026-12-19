@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+
+// executor: binds AST to schema, specializes each statement into a direct
+// execution plan (no bytecode VM), SIMD vectorized scans/filters/aggregates,
+// transactions. See docs/architecture.md. Skeleton: to be implemented.
+
+pub fn page_size() -> usize {
+    btree::PAGE_SIZE
+}
