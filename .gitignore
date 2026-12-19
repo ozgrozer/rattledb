@@ -35,3 +35,6 @@ node_modules/
 dist/
 .next/
 *.tsbuildinfo
+
+# Differential test build output (SQLite bridge binary)
+/tests/differential/.build/
