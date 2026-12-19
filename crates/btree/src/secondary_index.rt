@@ -1,0 +1,305 @@
+// Ordered secondary index supporting Integer and Text keys with optional UNIQUE enforcement.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyKind {
+    Integer,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+enum IndexEntries {
+    Int(Vec<(i64, u32)>),
+    Text(Vec<(String, u32)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct SecondaryIndex {
+    pub name: String,
+    pub col_idx: usize,
+    pub unique: bool,
+    pub key_kind: IndexKeyKind,
+    entries: IndexEntries,
+}
+
+impl SecondaryIndex {
+    pub fn new(name: String, col_idx: usize, unique: bool, key_kind: IndexKeyKind) -> SecondaryIndex {
+        let entries = match key_kind {
+            IndexKeyKind::Integer => IndexEntries::Int(Vec::new()),
+            IndexKeyKind::Text => IndexEntries::Text(Vec::new()),
+        };
+        SecondaryIndex {
+            name,
+            col_idx,
+            unique,
+            key_kind,
+            entries,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.entries {
+            IndexEntries::Int(v) => v.len(),
+            IndexEntries::Text(v) => v.len(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match &mut self.entries {
+            IndexEntries::Int(v) => v.clear(),
+            IndexEntries::Text(v) => v.clear(),
+        }
+    }
+
+    pub fn insert_int(&mut self, key: i64, slot: u32) -> Result<(), String> {
+        match &mut self.entries {
+            IndexEntries::Int(v) => {
+                let pos = lower_bound_int(v, key);
+                if self.unique && pos < v.len() && v[pos].0 == key {
+                    return Err(format!(
+                        "UNIQUE constraint failed: index {} (key {})",
+                        self.name, key
+                    ));
+                }
+                let mut ins = pos;
+                while ins < v.len() && v[ins].0 == key && v[ins].1 < slot {
+                    ins += 1;
+                }
+                if ins < v.len() && v[ins].0 == key && v[ins].1 == slot {
+                    return Ok(());
+                }
+                v.insert(ins, (key, slot));
+                Ok(())
+            }
+            _ => Err("index key type mismatch (expected INTEGER)".to_string()),
+        }
+    }
+
+    pub fn insert_text(&mut self, key: &str, slot: u32) -> Result<(), String> {
+        match &mut self.entries {
+            IndexEntries::Text(v) => {
+                let pos = lower_bound_text(v, key);
+                if self.unique && pos < v.len() && v[pos].0.as_str() == key {
+                    return Err(format!(
+                        "UNIQUE constraint failed: index {} (key '{}')",
+                        self.name, key
+                    ));
+                }
+                let mut ins = pos;
+                while ins < v.len() && v[ins].0.as_str() == key && v[ins].1 < slot {
+                    ins += 1;
+                }
+                if ins < v.len() && v[ins].0.as_str() == key && v[ins].1 == slot {
+                    return Ok(());
+                }
+                v.insert(ins, (key.to_string(), slot));
+                Ok(())
+            }
+            _ => Err("index key type mismatch (expected TEXT)".to_string()),
+        }
+    }
+
+    pub fn remove_int(&mut self, key: i64, slot: u32) -> bool {
+        if let IndexEntries::Int(v) = &mut self.entries {
+            let mut pos = lower_bound_int(v, key);
+            while pos < v.len() && v[pos].0 == key {
+                if v[pos].1 == slot {
+                    v.remove(pos);
+                    return true;
+                }
+                pos += 1;
+            }
+        }
+        false
+    }
+
+    pub fn remove_text(&mut self, key: &str, slot: u32) -> bool {
+        if let IndexEntries::Text(v) = &mut self.entries {
+            let mut pos = lower_bound_text(v, key);
+            while pos < v.len() && v[pos].0.as_str() == key {
+                if v[pos].1 == slot {
+                    v.remove(pos);
+                    return true;
+                }
+                pos += 1;
+            }
+        }
+        false
+    }
+
+    pub fn lookup_int_eq(&self, key: i64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let IndexEntries::Int(v) = &self.entries {
+            let mut pos = lower_bound_int(v, key);
+            while pos < v.len() && v[pos].0 == key {
+                out.push(v[pos].1);
+                pos += 1;
+            }
+        }
+        out
+    }
+
+    pub fn lookup_text_eq(&self, key: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let IndexEntries::Text(v) = &self.entries {
+            let mut pos = lower_bound_text(v, key);
+            while pos < v.len() && v[pos].0.as_str() == key {
+                out.push(v[pos].1);
+                pos += 1;
+            }
+        }
+        out
+    }
+
+    pub fn lookup_int_range(
+        &self,
+        lo: Option<(i64, bool)>,
+        hi: Option<(i64, bool)>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let IndexEntries::Int(v) = &self.entries {
+            let start = match lo {
+                Some((k, true)) => lower_bound_int(v, k),
+                Some((k, false)) => upper_bound_int(v, k),
+                None => 0,
+            };
+            let end = match hi {
+                Some((k, true)) => upper_bound_int(v, k),
+                Some((k, false)) => lower_bound_int(v, k),
+                None => v.len(),
+            };
+            if start < end {
+                out.reserve(end - start);
+                let mut i = start;
+                while i < end {
+                    out.push(v[i].1);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn lookup_text_range(
+        &self,
+        lo: Option<(&str, bool)>,
+        hi: Option<(&str, bool)>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let IndexEntries::Text(v) = &self.entries {
+            let start = match lo {
+                Some((k, true)) => lower_bound_text(v, k),
+                Some((k, false)) => upper_bound_text(v, k),
+                None => 0,
+            };
+            let end = match hi {
+                Some((k, true)) => upper_bound_text(v, k),
+                Some((k, false)) => lower_bound_text(v, k),
+                None => v.len(),
+            };
+            if start < end {
+                out.reserve(end - start);
+                let mut i = start;
+                while i < end {
+                    out.push(v[i].1);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn ordered_slots(&self, desc: bool) -> Vec<u32> {
+        match &self.entries {
+            IndexEntries::Int(v) => {
+                let mut out = Vec::with_capacity(v.len());
+                if desc {
+                    let mut i = v.len();
+                    while i > 0 {
+                        i -= 1;
+                        out.push(v[i].1);
+                    }
+                } else {
+                    let mut i = 0;
+                    while i < v.len() {
+                        out.push(v[i].1);
+                        i += 1;
+                    }
+                }
+                out
+            }
+            IndexEntries::Text(v) => {
+                let mut out = Vec::with_capacity(v.len());
+                if desc {
+                    let mut i = v.len();
+                    while i > 0 {
+                        i -= 1;
+                        out.push(v[i].1);
+                    }
+                } else {
+                    let mut i = 0;
+                    while i < v.len() {
+                        out.push(v[i].1);
+                        i += 1;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn lower_bound_int(v: &[(i64, u32)], key: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid].0 < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper_bound_int(v: &[(i64, u32)], key: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid].0 <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn lower_bound_text(v: &[(String, u32)], key: &str) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid].0.as_str() < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper_bound_text(v: &[(String, u32)], key: &str) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid].0.as_str() <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}

@@ -105,6 +105,39 @@ pub enum Plan {
         aggs: Vec<BoundAgg>,
         selection: Option<Expr>,
     },
+    SelectIndexEq {
+        table_idx: usize,
+        index_idx: usize,
+        val_expr: Expr,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+        order_by: Option<(usize, bool)>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
+    SelectIndexRange {
+        table_idx: usize,
+        index_idx: usize,
+        lo_expr: Option<(Expr, bool)>,
+        hi_expr: Option<(Expr, bool)>,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+        order_by: Option<(usize, bool)>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
+    SelectIndexOrder {
+        table_idx: usize,
+        index_idx: usize,
+        desc: bool,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
     SelectFullScan {
         table_idx: usize,
         proj_cols: Vec<usize>,
@@ -362,7 +395,7 @@ fn bind_select(
     // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE/DISTINCT/OFFSET
     if sel.selection.is_none() && !sel.distinct && sel.offset.is_none() {
         if let (Some((ocol, desc)), Some(limit)) = (order_bound, sel.limit) {
-            if table.store.int_slice(ocol).is_some() && limit > 0 && limit <= 1024 {
+            if table.store.int_slice(ocol).is_some() && table.find_index_on_col(ocol).is_none() && limit > 0 && limit <= 1024 {
                 return Ok(Plan::SelectTopKInt {
                     table_idx,
                     order_col: ocol,
@@ -403,9 +436,9 @@ fn bind_select(
                     }
                 }
             }
-            // Fast path 4: WHERE int_col <op> ? / const
+            // Fast path 4: WHERE int_col <op> ? / const (only if no secondary index on col_idx)
             if let Some((col_idx, op, src)) = match_col_int_cmp(table, expr) {
-                if table.store.int_slice(col_idx).is_some() {
+                if table.store.int_slice(col_idx).is_some() && table.find_index_on_col(col_idx).is_none() {
                     return Ok(Plan::SelectIntFilter {
                         table_idx,
                         filter_col: col_idx,
@@ -416,6 +449,76 @@ fn bind_select(
                     });
                 }
             }
+        }
+    }
+
+    // Secondary index planning: WHERE col = expr | col >/>=/</<= expr | col BETWEEN lo AND hi
+    if let Some(ref expr) = sel.selection {
+        if let Some((col_idx, op, rhs)) = match_col_static_cmp(table, expr) {
+            if let Some((index_idx, _)) = table.find_index_on_col(col_idx) {
+                if op == BinOp::Eq {
+                    return Ok(Plan::SelectIndexEq {
+                        table_idx,
+                        index_idx,
+                        val_expr: rhs,
+                        proj_cols,
+                        col_names,
+                        order_by: order_bound,
+                        limit: sel.limit,
+                        offset: sel.offset,
+                        distinct: sel.distinct,
+                    });
+                } else if matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le) {
+                    let (lo_expr, hi_expr) = match op {
+                        BinOp::Gt => (Some((rhs, false)), None),
+                        BinOp::Ge => (Some((rhs, true)), None),
+                        BinOp::Lt => (None, Some((rhs, false))),
+                        BinOp::Le => (None, Some((rhs, true))),
+                        _ => (None, None),
+                    };
+                    return Ok(Plan::SelectIndexRange {
+                        table_idx,
+                        index_idx,
+                        lo_expr,
+                        hi_expr,
+                        proj_cols,
+                        col_names,
+                        order_by: order_bound,
+                        limit: sel.limit,
+                        offset: sel.offset,
+                        distinct: sel.distinct,
+                    });
+                }
+            }
+        }
+        if let Some((col_idx, lo, hi)) = match_col_static_between(table, expr) {
+            if let Some((index_idx, _)) = table.find_index_on_col(col_idx) {
+                return Ok(Plan::SelectIndexRange {
+                    table_idx,
+                    index_idx,
+                    lo_expr: Some((lo, true)),
+                    hi_expr: Some((hi, true)),
+                    proj_cols,
+                    col_names,
+                    order_by: order_bound,
+                    limit: sel.limit,
+                    offset: sel.offset,
+                    distinct: sel.distinct,
+                });
+            }
+        }
+    } else if let Some((ocol, desc)) = order_bound {
+        if let Some((index_idx, _)) = table.find_index_on_col(ocol) {
+            return Ok(Plan::SelectIndexOrder {
+                table_idx,
+                index_idx,
+                desc,
+                proj_cols,
+                col_names,
+                limit: sel.limit,
+                offset: sel.offset,
+                distinct: sel.distinct,
+            });
         }
     }
 
@@ -569,6 +672,25 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
             let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
             lines.push(format!("AGGREGATE SCAN {}", tname));
         }
+        Plan::SelectIndexEq { table_idx, index_idx, .. } => {
+            let (tname, iname) = table_ref(tables, *table_idx)
+                .map(|t| (t.schema.name.as_str(), t.indexes[*index_idx].name.as_str()))
+                .unwrap_or(("?", "?"));
+            lines.push(format!("SEARCH {} USING INDEX {} (col=?)", tname, iname));
+        }
+        Plan::SelectIndexRange { table_idx, index_idx, .. } => {
+            let (tname, iname) = table_ref(tables, *table_idx)
+                .map(|t| (t.schema.name.as_str(), t.indexes[*index_idx].name.as_str()))
+                .unwrap_or(("?", "?"));
+            lines.push(format!("SEARCH {} USING INDEX {} (RANGE)", tname, iname));
+        }
+        Plan::SelectIndexOrder { table_idx, index_idx, desc, .. } => {
+            let (tname, iname) = table_ref(tables, *table_idx)
+                .map(|t| (t.schema.name.as_str(), t.indexes[*index_idx].name.as_str()))
+                .unwrap_or(("?", "?"));
+            let dir = if *desc { "DESC" } else { "ASC" };
+            lines.push(format!("SCAN {} USING INDEX {} (ORDER BY {})", tname, iname, dir));
+        }
         Plan::SelectFullScan { table_idx, order_by, distinct, .. } => {
             let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
             lines.push(format!("SCAN {}", tname));
@@ -615,4 +737,44 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
         columns: vec!["id".to_string(), "detail".to_string()],
         rows,
     }
+}
+
+fn is_static_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::UnaryNeg(inner) => is_static_expr(inner),
+        _ => false,
+    }
+}
+
+fn match_col_static_cmp(table: &Table, expr: &Expr) -> Option<(usize, BinOp, Expr)> {
+    if let Expr::Binary { left, op, right } = expr {
+        match left.as_ref() {
+            Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
+                if is_static_expr(right) {
+                    if let Some(ci) = table.schema.col_index(name) {
+                        return Some((ci, *op, (**right).clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn match_col_static_between(table: &Table, expr: &Expr) -> Option<(usize, Expr, Expr)> {
+    if let Expr::Between { expr: inner, low, high } = expr {
+        match inner.as_ref() {
+            Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
+                if is_static_expr(low) && is_static_expr(high) {
+                    if let Some(ci) = table.schema.col_index(name) {
+                        return Some((ci, (**low).clone(), (**high).clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

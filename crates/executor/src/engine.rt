@@ -1,7 +1,7 @@
 // Direct specialized SQL query executor (no bytecode VM overhead).
 
 use std::collections::HashMap;
-use sql_parser::{AlterTableStmt, CreateTableStmt, DropTableStmt, Expr, Statement, parse_sql};
+use sql_parser::{AlterTableStmt, CreateIndexStmt, CreateTableStmt, DropIndexStmt, DropTableStmt, Expr, Statement, parse_sql};
 use storage::{
     DurabilityMode, Pager, Wal, WalRecordKind, write_i64_le, write_u32_le,
 };
@@ -15,6 +15,7 @@ use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement, explain_p
 pub struct Database {
     pub tables: Vec<Option<Table>>,
     pub table_names: HashMap<String, usize>,
+    pub index_names: HashMap<String, (usize, String)>,
     pub pager: Pager,
     pub wal: Wal,
     pub in_txn: bool,
@@ -28,6 +29,7 @@ impl Database {
         Database {
             tables: Vec::new(),
             table_names: HashMap::new(),
+            index_names: HashMap::new(),
             pager: Pager::open_memory(1024),
             wal: Wal::open_memory(),
             in_txn: false,
@@ -45,6 +47,7 @@ impl Database {
         Ok(Database {
             tables: Vec::new(),
             table_names: HashMap::new(),
+            index_names: HashMap::new(),
             pager,
             wal,
             in_txn: false,
@@ -117,8 +120,8 @@ impl Database {
             Plan::CreateTable(c) => self.exec_create_table(c),
             Plan::DropTable(d) => self.exec_drop_table(d),
             Plan::AlterTable(a) => self.exec_alter_table(a),
-            Plan::CreateIndex(_) => Err("CREATE INDEX not yet wired".to_string()),
-            Plan::DropIndex(_) => Err("DROP INDEX not yet wired".to_string()),
+            Plan::CreateIndex(ci) => self.exec_create_index(ci),
+            Plan::DropIndex(di) => self.exec_drop_index(di),
             Plan::Explain(inner) => Ok(explain_plan(&self.tables, inner)),
             Plan::Begin => {
                 self.in_txn = true;
@@ -615,6 +618,17 @@ impl Database {
         let key = d.name.to_ascii_lowercase();
         if let Some(idx) = self.table_names.remove(&key) {
             self.tables[idx] = None;
+            let mut drop_keys = Vec::new();
+            for (k, (tidx, _)) in self.index_names.iter() {
+                if *tidx == idx {
+                    drop_keys.push(k.clone());
+                }
+            }
+            let mut i = 0;
+            while i < drop_keys.len() {
+                self.index_names.remove(&drop_keys[i]);
+                i += 1;
+            }
             if self.wal.mode != DurabilityMode::Memory {
                 self.wal
                     .append(WalRecordKind::DropTable, d.name.as_bytes())
@@ -639,6 +653,42 @@ impl Database {
         table.add_column(a.column.clone())?;
         self.last_changes = 0;
         Ok(QueryResult::Ok)
+    }
+
+    fn exec_create_index(&mut self, ci: &CreateIndexStmt) -> Result<QueryResult, String> {
+        let key = ci.name.to_ascii_lowercase();
+        if self.index_names.contains_key(&key) {
+            if ci.if_not_exists {
+                return Ok(QueryResult::Ok);
+            }
+            return Err(format!("index {} already exists", ci.name));
+        }
+        let tidx = self.find_table_idx(&ci.table)?;
+        let col_idx = self
+            .table_ref(tidx)?
+            .schema
+            .col_index(&ci.column)
+            .ok_or_else(|| format!("no such column: {}", ci.column))?;
+        let table = self.table_mut(tidx)?;
+        table.add_index(ci.name.clone(), col_idx, ci.unique)?;
+        self.index_names.insert(key, (tidx, ci.name.clone()));
+        self.last_changes = 0;
+        Ok(QueryResult::Ok)
+    }
+
+    fn exec_drop_index(&mut self, di: &DropIndexStmt) -> Result<QueryResult, String> {
+        let key = di.name.to_ascii_lowercase();
+        if let Some((tidx, orig_name)) = self.index_names.remove(&key) {
+            if let Ok(table) = self.table_mut(tidx) {
+                table.drop_index(&orig_name);
+            }
+            self.last_changes = 0;
+            Ok(QueryResult::Ok)
+        } else if di.if_exists {
+            Ok(QueryResult::Ok)
+        } else {
+            Err(format!("no such index: {}", di.name))
+        }
     }
 
     fn exec_insert(

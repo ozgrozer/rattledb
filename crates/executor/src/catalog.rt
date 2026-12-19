@@ -1,6 +1,6 @@
 // Schema catalog, runtime SQL values, query results, and transaction undo log.
 
-use btree::{ColumnKind, TableStore};
+use btree::{ColumnKind, IndexKeyKind, SecondaryIndex, TableStore};
 use sql_parser::{ColumnDef, DataType};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,13 +161,167 @@ impl TableSchema {
 pub struct Table {
     pub schema: TableSchema,
     pub store: TableStore,
+    pub indexes: Vec<SecondaryIndex>,
 }
 
 impl Table {
     pub fn new(schema: TableSchema) -> Table {
         let kinds = schema.column_kinds();
         let store = TableStore::new(&kinds, schema.pk_col);
-        Table { schema, store }
+        Table {
+            schema,
+            store,
+            indexes: Vec::new(),
+        }
+    }
+
+    pub fn find_index_on_col(&self, col_idx: usize) -> Option<(usize, &SecondaryIndex)> {
+        let mut i = 0;
+        while i < self.indexes.len() {
+            if self.indexes[i].col_idx == col_idx {
+                return Some((i, &self.indexes[i]));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn add_index(&mut self, name: String, col_idx: usize, unique: bool) -> Result<(), String> {
+        let key_kind = match self.schema.columns[col_idx].data_type {
+            DataType::Integer => IndexKeyKind::Integer,
+            DataType::Text => IndexKeyKind::Text,
+            _ => return Err("secondary indexes are supported on INTEGER and TEXT columns".to_string()),
+        };
+        let mut idx = SecondaryIndex::new(name, col_idx, unique, key_kind);
+        let n = self.store.alive.len();
+        let mut s = 0;
+        while s < n {
+            if self.store.alive[s] != 0 && !self.store.is_null(col_idx, s) {
+                match key_kind {
+                    IndexKeyKind::Integer => {
+                        if let Some(sl) = self.store.int_slice(col_idx) {
+                            idx.insert_int(sl[s], s as u32)?;
+                        }
+                    }
+                    IndexKeyKind::Text => {
+                        let txt = self.store.columns[col_idx].get_text(s);
+                        idx.insert_text(txt, s as u32)?;
+                    }
+                }
+            }
+            s += 1;
+        }
+        self.indexes.push(idx);
+        Ok(())
+    }
+
+    pub fn drop_index(&mut self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let mut i = 0;
+        while i < self.indexes.len() {
+            if self.indexes[i].name.to_ascii_lowercase() == key {
+                self.indexes.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn index_insert_slot(&mut self, slot: usize) -> Result<(), String> {
+        let num = self.indexes.len();
+        if num == 0 {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < num {
+            let col_idx = self.indexes[i].col_idx;
+            if !self.store.is_null(col_idx, slot) {
+                let res = match self.indexes[i].key_kind {
+                    IndexKeyKind::Integer => {
+                        let v = self.store.int_slice(col_idx).map(|s| s[slot]).unwrap_or(0);
+                        self.indexes[i].insert_int(v, slot as u32)
+                    }
+                    IndexKeyKind::Text => {
+                        let txt = self.store.columns[col_idx].get_text(slot).to_string();
+                        self.indexes[i].insert_text(&txt, slot as u32)
+                    }
+                };
+                if let Err(e) = res {
+                    // Roll back indexes 0..i
+                    let mut j = 0;
+                    while j < i {
+                        let c2 = self.indexes[j].col_idx;
+                        if !self.store.is_null(c2, slot) {
+                            match self.indexes[j].key_kind {
+                                IndexKeyKind::Integer => {
+                                    let v = self.store.int_slice(c2).map(|s| s[slot]).unwrap_or(0);
+                                    self.indexes[j].remove_int(v, slot as u32);
+                                }
+                                IndexKeyKind::Text => {
+                                    let txt = self.store.columns[c2].get_text(slot).to_string();
+                                    self.indexes[j].remove_text(&txt, slot as u32);
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    return Err(e);
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn index_remove_slot(&mut self, slot: usize) {
+        let num = self.indexes.len();
+        let mut i = 0;
+        while i < num {
+            let col_idx = self.indexes[i].col_idx;
+            if !self.store.is_null(col_idx, slot) {
+                match self.indexes[i].key_kind {
+                    IndexKeyKind::Integer => {
+                        let v = self.store.int_slice(col_idx).map(|s| s[slot]).unwrap_or(0);
+                        self.indexes[i].remove_int(v, slot as u32);
+                    }
+                    IndexKeyKind::Text => {
+                        let txt = self.store.columns[col_idx].get_text(slot).to_string();
+                        self.indexes[i].remove_text(&txt, slot as u32);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn rebuild_all_secondary_indexes(&mut self) -> Result<(), String> {
+        let num = self.indexes.len();
+        let n = self.store.alive.len();
+        let mut i = 0;
+        while i < num {
+            self.indexes[i].clear();
+            let col_idx = self.indexes[i].col_idx;
+            let key_kind = self.indexes[i].key_kind;
+            let mut s = 0;
+            while s < n {
+                if self.store.alive[s] != 0 && !self.store.is_null(col_idx, s) {
+                    match key_kind {
+                        IndexKeyKind::Integer => {
+                            let v = self.store.int_slice(col_idx).map(|sl| sl[s]).unwrap_or(0);
+                            self.indexes[i].insert_int(v, s as u32)?;
+                        }
+                        IndexKeyKind::Text => {
+                            let txt = self.store.columns[col_idx].get_text(s).to_string();
+                            self.indexes[i].insert_text(&txt, s as u32)?;
+                        }
+                    }
+                }
+                s += 1;
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     pub fn read_value(&self, col: usize, slot: usize) -> Value {

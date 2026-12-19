@@ -1,6 +1,6 @@
 // Expression evaluation, column kernels, top-K selection, and read-only SELECT execution.
 
-use btree::ColumnStore;
+use btree::{ColumnStore, IndexKeyKind};
 use sql_parser::{AggFunc, Assignment, BinOp, Expr, Literal};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
 use crate::plan::{BoundAgg, BulkIntUpdateOp, IntSource, Plan, table_ref};
@@ -12,6 +12,9 @@ pub fn is_select_plan(plan: &Plan) -> bool {
         | Plan::SelectIntFilter { .. }
         | Plan::SelectTopKInt { .. }
         | Plan::SelectAggregate { .. }
+        | Plan::SelectIndexEq { .. }
+        | Plan::SelectIndexRange { .. }
+        | Plan::SelectIndexOrder { .. }
         | Plan::SelectFullScan { .. } => true,
         _ => false,
     }
@@ -1007,3 +1010,44 @@ pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp:
     }
 }
 
+
+fn materialize_slots(
+    table: &Table,
+    raw_slots: &[u32],
+    proj_cols: &[usize],
+    col_names: &[String],
+    order_by: Option<(usize, bool)>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    distinct: bool,
+) -> Result<QueryResult, String> {
+    let mut slots: Vec<usize> = Vec::with_capacity(raw_slots.len());
+    let mut i = 0;
+    while i < raw_slots.len() {
+        let s = raw_slots[i] as usize;
+        if s < table.store.alive.len() && table.store.alive[s] != 0 {
+            slots.push(s);
+        }
+        i += 1;
+    }
+    if let Some((ocol, desc)) = order_by {
+        slots.sort_by(|a, b| {
+            let ord = cmp_col_slots(table, ocol, *a, *b);
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+    let mut rows = Vec::with_capacity(slots.len());
+    let mut j = 0;
+    while j < slots.len() {
+        rows.push(table.read_row(slots[j], proj_cols));
+        j += 1;
+    }
+    if distinct {
+        rows = deduplicate_rows(rows);
+    }
+    rows = apply_offset_limit(rows, offset, limit);
+    Ok(QueryResult::Rows {
+        columns: col_names.clone(),
+        rows,
+    })
+}
