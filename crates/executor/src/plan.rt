@@ -1,0 +1,514 @@
+// Query planner and binder: turns SQL AST statements into specialized Plans.
+
+use std::collections::HashMap;
+use sql_parser::{
+    AggFunc, BinOp, CreateTableStmt, DeleteStmt, DropTableStmt, Expr, InsertStmt, SelectItem,
+    SelectStmt, Statement, UpdateStmt,
+};
+use crate::catalog::{ParamVal, Table};
+use crate::eval::{
+    match_bulk_int_update, match_col_int_between, match_col_int_cmp, match_int_source,
+};
+
+pub struct PreparedStmt {
+    pub plan: Plan,
+}
+
+#[derive(Debug, Clone)]
+pub enum IntSource {
+    Const(i64),
+    Param(usize),
+}
+
+impl IntSource {
+    pub fn eval(&self, params: &[ParamVal]) -> Result<i64, String> {
+        match self {
+            IntSource::Const(v) => Ok(*v),
+            IntSource::Param(idx) => {
+                if *idx >= params.len() {
+                    return Err(format!("missing parameter ?{}", idx + 1));
+                }
+                params[*idx]
+                    .as_i64()
+                    .ok_or_else(|| format!("parameter ?{} is not an integer", idx + 1))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BulkIntUpdateOp {
+    Set(IntSource),
+    AddSelf(IntSource),
+    SubSelf(IntSource),
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundAgg {
+    pub func: AggFunc,
+    pub col: Option<usize>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Plan {
+    CreateTable(CreateTableStmt),
+    DropTable(DropTableStmt),
+    Begin,
+    Commit,
+    Rollback,
+    Pragma {
+        name: String,
+        value: Option<String>,
+    },
+    Insert {
+        table_idx: usize,
+        table_name: String,
+        col_map: Vec<usize>,
+        values: Vec<Expr>,
+    },
+    SelectPointPk {
+        table_idx: usize,
+        pk_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectRangePk {
+        table_idx: usize,
+        lo_src: IntSource,
+        hi_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectIntFilter {
+        table_idx: usize,
+        filter_col: usize,
+        op: BinOp,
+        rhs_src: IntSource,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectTopKInt {
+        table_idx: usize,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+    },
+    SelectAggregate {
+        table_idx: usize,
+        aggs: Vec<BoundAgg>,
+        selection: Option<Expr>,
+    },
+    SelectFullScan {
+        table_idx: usize,
+        proj_cols: Vec<usize>,
+        col_names: Vec<String>,
+        selection: Option<Expr>,
+        order_by: Option<(usize, bool)>,
+        limit: Option<usize>,
+    },
+    UpdatePointPkInt {
+        table_idx: usize,
+        table_name: String,
+        pk_src: IntSource,
+        target_col: usize,
+        val_src: IntSource,
+    },
+    UpdateBulkIntWhere {
+        table_idx: usize,
+        table_name: String,
+        target_col: usize,
+        update_op: BulkIntUpdateOp,
+        filter_col: usize,
+        filter_op: BinOp,
+        rhs_src: IntSource,
+    },
+    UpdateGeneral {
+        table_idx: usize,
+        table_name: String,
+        assignments: Vec<(usize, Expr)>,
+        selection: Option<Expr>,
+    },
+    DeletePointPk {
+        table_idx: usize,
+        table_name: String,
+        pk_src: IntSource,
+    },
+    DeleteBulkIntWhere {
+        table_idx: usize,
+        table_name: String,
+        filter_col: usize,
+        filter_op: BinOp,
+        rhs_src: IntSource,
+    },
+    DeleteGeneral {
+        table_idx: usize,
+        table_name: String,
+        selection: Option<Expr>,
+    },
+}
+
+
+pub fn find_table_idx(
+    table_names: &HashMap<String, usize>,
+    name: &str,
+) -> Result<usize, String> {
+    let key = name.to_ascii_lowercase();
+    table_names
+        .get(&key)
+        .copied()
+        .ok_or_else(|| format!("no such table: {}", name))
+}
+
+pub fn table_ref<'a>(tables: &'a [Option<Table>], idx: usize) -> Result<&'a Table, String> {
+    tables
+        .get(idx)
+        .and_then(|t| t.as_ref())
+        .ok_or_else(|| "table was dropped".to_string())
+}
+
+pub fn bind_statement(
+    tables: &[Option<Table>],
+    table_names: &HashMap<String, usize>,
+    stmt: Statement,
+) -> Result<Plan, String> {
+    match stmt {
+        Statement::CreateTable(c) => Ok(Plan::CreateTable(c)),
+        Statement::DropTable(d) => Ok(Plan::DropTable(d)),
+        Statement::Begin => Ok(Plan::Begin),
+        Statement::Commit => Ok(Plan::Commit),
+        Statement::Rollback => Ok(Plan::Rollback),
+        Statement::Pragma { name, value } => Ok(Plan::Pragma { name, value }),
+        Statement::Insert(ins) => bind_insert(tables, table_names, ins),
+        Statement::Select(sel) => bind_select(tables, table_names, sel),
+        Statement::Update(upd) => bind_update(tables, table_names, upd),
+        Statement::Delete(del) => bind_delete(tables, table_names, del),
+    }
+}
+
+fn bind_insert(
+    tables: &[Option<Table>],
+    table_names: &HashMap<String, usize>,
+    ins: InsertStmt,
+) -> Result<Plan, String> {
+    let table_idx = find_table_idx(table_names, &ins.table)?;
+    let table = table_ref(tables, table_idx)?;
+    let ncols = table.schema.columns.len();
+
+    let col_map = match ins.columns {
+        Some(cols) => {
+            let mut map = Vec::with_capacity(cols.len());
+            let mut i = 0;
+            while i < cols.len() {
+                let ci = table
+                    .schema
+                    .col_index(&cols[i])
+                    .ok_or_else(|| format!("no such column: {}", cols[i]))?;
+                map.push(ci);
+                i += 1;
+            }
+            map
+        }
+        None => {
+            let mut map = Vec::with_capacity(ncols);
+            let mut i = 0;
+            while i < ncols {
+                map.push(i);
+                i += 1;
+            }
+            map
+        }
+    };
+
+    if col_map.len() != ins.values.len() {
+        return Err(format!(
+            "INSERT column count ({}) does not match value count ({})",
+            col_map.len(),
+            ins.values.len()
+        ));
+    }
+
+    Ok(Plan::Insert {
+        table_idx,
+        table_name: table.schema.name.clone(),
+        col_map,
+        values: ins.values,
+    })
+}
+
+fn bind_select(
+    tables: &[Option<Table>],
+    table_names: &HashMap<String, usize>,
+    sel: SelectStmt,
+) -> Result<Plan, String> {
+    let table_idx = find_table_idx(table_names, &sel.table)?;
+    let table = table_ref(tables, table_idx)?;
+
+    // Check if this is an aggregate query
+    let mut has_agg = false;
+    let mut i = 0;
+    while i < sel.items.len() {
+        if let SelectItem::Aggregate { .. } = sel.items[i] {
+            has_agg = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_agg {
+        let mut aggs = Vec::with_capacity(sel.items.len());
+        let mut j = 0;
+        while j < sel.items.len() {
+            match &sel.items[j] {
+                SelectItem::Aggregate { func, col } => {
+                    let col_idx = match col {
+                        Some(c) => Some(
+                            table
+                                .schema
+                                .col_index(c)
+                                .ok_or_else(|| format!("no such column: {}", c))?,
+                        ),
+                        None => None,
+                    };
+                    let label = match col {
+                        Some(c) => format!("{:?}({})", func, c),
+                        None => "COUNT(*)".to_string(),
+                    };
+                    aggs.push(BoundAgg {
+                        func: *func,
+                        col: col_idx,
+                        name: label,
+                    });
+                }
+                _ => return Err("cannot mix aggregates and plain columns without GROUP BY".to_string()),
+            }
+            j += 1;
+        }
+        return Ok(Plan::SelectAggregate {
+            table_idx,
+            aggs,
+            selection: sel.selection,
+        });
+    }
+
+    // Resolve projection columns
+    let mut proj_cols = Vec::new();
+    let mut col_names = Vec::new();
+    let mut k = 0;
+    while k < sel.items.len() {
+        match &sel.items[k] {
+            SelectItem::Wildcard => {
+                let mut c = 0;
+                while c < table.schema.columns.len() {
+                    proj_cols.push(c);
+                    col_names.push(table.schema.columns[c].name.clone());
+                    c += 1;
+                }
+            }
+            SelectItem::Column(name) => {
+                let ci = table
+                    .schema
+                    .col_index(name)
+                    .ok_or_else(|| format!("no such column: {}", name))?;
+                proj_cols.push(ci);
+                col_names.push(table.schema.columns[ci].name.clone());
+            }
+            SelectItem::Aggregate { .. } => {}
+        }
+        k += 1;
+    }
+
+    let order_bound: Option<(usize, bool)> = match sel.order_by {
+        Some(OrderBy { column, desc }) => {
+            let ci = table
+                .schema
+                .col_index(&column)
+                .ok_or_else(|| format!("no such column in ORDER BY: {}", column))?;
+            Some((ci, desc))
+        }
+        None => None,
+    };
+
+    // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE
+    if sel.selection.is_none() {
+        if let (Some((ocol, desc)), Some(limit)) = (order_bound, sel.limit) {
+            if table.store.int_slice(ocol).is_some() && limit > 0 && limit <= 1024 {
+                return Ok(Plan::SelectTopKInt {
+                    table_idx,
+                    order_col: ocol,
+                    desc,
+                    limit,
+                    proj_cols,
+                    col_names,
+                });
+            }
+        }
+    }
+
+    // Fast paths when no ORDER BY / LIMIT
+    if order_bound.is_none() && sel.limit.is_none() {
+        if let Some(ref expr) = sel.selection {
+            // Fast path 2: WHERE pk = ? / const
+            if let Some(pk_col) = table.schema.pk_col {
+                if let Some((col_idx, BinOp::Eq, src)) = match_col_int_cmp(table, expr) {
+                    if col_idx == pk_col {
+                        return Ok(Plan::SelectPointPk {
+                            table_idx,
+                            pk_src: src,
+                            proj_cols,
+                            col_names,
+                        });
+                    }
+                }
+                // Fast path 3: WHERE pk BETWEEN lo AND hi
+                if let Some((col_idx, lo_src, hi_src)) = match_col_int_between(table, expr) {
+                    if col_idx == pk_col {
+                        return Ok(Plan::SelectRangePk {
+                            table_idx,
+                            lo_src,
+                            hi_src,
+                            proj_cols,
+                            col_names,
+                        });
+                    }
+                }
+            }
+            // Fast path 4: WHERE int_col <op> ? / const
+            if let Some((col_idx, op, src)) = match_col_int_cmp(table, expr) {
+                if table.store.int_slice(col_idx).is_some() {
+                    return Ok(Plan::SelectIntFilter {
+                        table_idx,
+                        filter_col: col_idx,
+                        op,
+                        rhs_src: src,
+                        proj_cols,
+                        col_names,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(Plan::SelectFullScan {
+        table_idx,
+        proj_cols,
+        col_names,
+        selection: sel.selection,
+        order_by: order_bound,
+        limit: sel.limit,
+    })
+}
+
+fn bind_update(
+    tables: &[Option<Table>],
+    table_names: &HashMap<String, usize>,
+    upd: UpdateStmt,
+) -> Result<Plan, String> {
+    let table_idx = find_table_idx(table_names, &upd.table)?;
+    let table = table_ref(tables, table_idx)?;
+
+    let mut bound_assigns: Vec<(usize, Expr)> = Vec::with_capacity(upd.assignments.len());
+    let mut i = 0;
+    while i < upd.assignments.len() {
+        let Assignment { column, value } = &upd.assignments[i];
+        let ci = table
+            .schema
+            .col_index(column)
+            .ok_or_else(|| format!("no such column: {}", column))?;
+        bound_assigns.push((ci, value.clone()));
+        i += 1;
+    }
+
+    // Fast paths for single-column integer UPDATE
+    if bound_assigns.len() == 1 {
+        let target_col = bound_assigns[0].0;
+        let val_expr = &bound_assigns[0].1;
+        if table.store.int_slice(target_col).is_some() {
+            if let Some(ref sel) = upd.selection {
+                // Fast path 1: UPDATE t SET int_col = ? WHERE pk = ?
+                if let Some(pk_col) = table.schema.pk_col {
+                    if let Some((fcol, BinOp::Eq, pk_src)) = match_col_int_cmp(table, sel) {
+                        if fcol == pk_col {
+                            if let Some(val_src) = match_int_source(val_expr) {
+                                return Ok(Plan::UpdatePointPkInt {
+                                    table_idx,
+                                    table_name: table.schema.name.clone(),
+                                    pk_src,
+                                    target_col,
+                                    val_src,
+                                });
+                            }
+                        }
+                    }
+                }
+                // Fast path 2: UPDATE t SET int_col = int_col + c WHERE int_col < ?
+                if let Some((fcol, fop, rhs_src)) = match_col_int_cmp(table, sel) {
+                    if table.store.int_slice(fcol).is_some() {
+                        if let Some(uop) = match_bulk_int_update(table, target_col, val_expr) {
+                            return Ok(Plan::UpdateBulkIntWhere {
+                                table_idx,
+                                table_name: table.schema.name.clone(),
+                                target_col,
+                                update_op: uop,
+                                filter_col: fcol,
+                                filter_op: fop,
+                                rhs_src,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Plan::UpdateGeneral {
+        table_idx,
+        table_name: table.schema.name.clone(),
+        assignments: bound_assigns,
+        selection: upd.selection,
+    })
+}
+
+fn bind_delete(
+    tables: &[Option<Table>],
+    table_names: &HashMap<String, usize>,
+    del: DeleteStmt,
+) -> Result<Plan, String> {
+    let table_idx = find_table_idx(table_names, &del.table)?;
+    let table = table_ref(tables, table_idx)?;
+
+    if let Some(ref sel) = del.selection {
+        if let Some(pk_col) = table.schema.pk_col {
+            if let Some((fcol, BinOp::Eq, pk_src)) = match_col_int_cmp(table, sel) {
+                if fcol == pk_col {
+                    return Ok(Plan::DeletePointPk {
+                        table_idx,
+                        table_name: table.schema.name.clone(),
+                        pk_src,
+                    });
+                }
+            }
+        }
+        if let Some((fcol, fop, rhs_src)) = match_col_int_cmp(table, sel) {
+            if table.store.int_slice(fcol).is_some() {
+                return Ok(Plan::DeleteBulkIntWhere {
+                    table_idx,
+                    table_name: table.schema.name.clone(),
+                    filter_col: fcol,
+                    filter_op: fop,
+                    rhs_src,
+                });
+            }
+        }
+    }
+
+    Ok(Plan::DeleteGeneral {
+        table_idx,
+        table_name: table.schema.name.clone(),
+        selection: del.selection,
+    })
+}
+
+/// Streaming zero-allocation query drain: returns (rows_seen, sum_of_col0_i64).
+/// Mirrors sqlite3_step + sqlite3_column_int64(s, 0) in bench/sqlite_bench.c.

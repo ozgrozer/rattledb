@@ -1,0 +1,881 @@
+// Expression evaluation, column kernels, top-K selection, and read-only SELECT execution.
+
+use btree::ColumnStore;
+use sql_parser::{AggFunc, Assignment, BinOp, Expr, Literal};
+use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
+use crate::plan::{BoundAgg, BulkIntUpdateOp, IntSource, Plan, table_ref};
+
+pub fn is_select_plan(plan: &Plan) -> bool {
+    match plan {
+        Plan::SelectPointPk { .. }
+        | Plan::SelectRangePk { .. }
+        | Plan::SelectIntFilter { .. }
+        | Plan::SelectTopKInt { .. }
+        | Plan::SelectAggregate { .. }
+        | Plan::SelectFullScan { .. } => true,
+        _ => false,
+    }
+}
+
+/// Executes read-only SELECT plans without borrowing Database mutably.
+pub fn exec_select_plan(
+    tables: &[Option<Table>],
+    plan: &Plan,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    match plan {
+        Plan::SelectPointPk {
+            table_idx,
+            pk_src,
+            proj_cols,
+            col_names,
+        } => {
+            let pk = pk_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            let mut rows = Vec::with_capacity(1);
+            if let Some(slot) = table.store.pk_index.get(pk) {
+                let s = slot as usize;
+                if table.store.alive[s] != 0 {
+                    rows.push(table.read_row(s, proj_cols));
+                }
+            }
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectRangePk {
+            table_idx,
+            lo_src,
+            hi_src,
+            proj_cols,
+            col_names,
+        } => {
+            let lo = lo_src.eval(params)?;
+            let hi = hi_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            let mut rows = Vec::new();
+            table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                let s = slot as usize;
+                if table.store.alive[s] != 0 {
+                    rows.push(table.read_row(s, proj_cols));
+                }
+            });
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectIntFilter {
+            table_idx,
+            filter_col,
+            op,
+            rhs_src,
+            proj_cols,
+            col_names,
+        } => {
+            let rhs = rhs_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            let fslice = table.store.int_slice(*filter_col).unwrap();
+            let alive = &table.store.alive;
+            let n = alive.len();
+            let mut rows = Vec::new();
+            let mut i = 0;
+            while i < n {
+                if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                    rows.push(table.read_row(i, proj_cols));
+                }
+                i += 1;
+            }
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectTopKInt {
+            table_idx,
+            order_col,
+            desc,
+            limit,
+            proj_cols,
+            col_names,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let winners = top_k_int_slots(table, *order_col, *desc, *limit);
+            let mut rows = Vec::with_capacity(winners.len());
+            let mut i = 0;
+            while i < winners.len() {
+                rows.push(table.read_row(winners[i], proj_cols));
+                i += 1;
+            }
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectAggregate {
+            table_idx,
+            aggs,
+            selection,
+        } => {
+            let row = run_aggregate(tables, *table_idx, aggs, selection, params)?;
+            let mut columns = Vec::with_capacity(aggs.len());
+            let mut i = 0;
+            while i < aggs.len() {
+                columns.push(aggs[i].name.clone());
+                i += 1;
+            }
+            Ok(QueryResult::Rows {
+                columns,
+                rows: vec![row],
+            })
+        }
+        Plan::SelectFullScan {
+            table_idx,
+            proj_cols,
+            col_names,
+            selection,
+            order_by,
+            limit,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let alive = &table.store.alive;
+            let n = alive.len();
+            let mut matching_slots: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                if alive[i] != 0 {
+                    let pass = match selection {
+                        Some(expr) => eval_bool_expr(table, i, expr, params)?,
+                        None => true,
+                    };
+                    if pass {
+                        matching_slots.push(i);
+                    }
+                }
+                i += 1;
+            }
+            if let Some((ocol, desc)) = *order_by {
+                matching_slots.sort_by(|&a, &b| {
+                    let ord = cmp_col_slots(table, ocol, a, b);
+                    if desc { ord.reverse() } else { ord }
+                });
+            }
+            if let Some(lim) = *limit {
+                if matching_slots.len() > lim {
+                    matching_slots.truncate(lim);
+                }
+            }
+            let mut rows = Vec::with_capacity(matching_slots.len());
+            let mut j = 0;
+            while j < matching_slots.len() {
+                rows.push(table.read_row(matching_slots[j], proj_cols));
+                j += 1;
+            }
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        _ => Err("internal error: non-SELECT plan passed to exec_select_plan".to_string()),
+    }
+}
+
+/// Streaming zero-allocation query drain for read-only SELECT plans.
+pub fn exec_drain_select_plan(
+    tables: &[Option<Table>],
+    plan: &Plan,
+    params: &[ParamVal],
+) -> Result<(usize, i64), String> {
+    match plan {
+        Plan::SelectPointPk {
+            table_idx,
+            pk_src,
+            proj_cols,
+            ..
+        } => {
+            let pk = pk_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            if let Some(slot) = table.store.pk_index.get(pk) {
+                let s = slot as usize;
+                if table.store.alive[s] != 0 {
+                    let c0 = read_col_i64(table, proj_cols[0], s);
+                    return Ok((1, c0));
+                }
+            }
+            Ok((0, 0))
+        }
+        Plan::SelectRangePk {
+            table_idx,
+            lo_src,
+            hi_src,
+            proj_cols,
+            ..
+        } => {
+            let lo = lo_src.eval(params)?;
+            let hi = hi_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            let c0_idx = proj_cols[0];
+            let mut count: usize = 0;
+            let mut acc: i64 = 0;
+            if let Some(c0_slice) = table.store.int_slice(c0_idx) {
+                let alive = &table.store.alive;
+                table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                    let s = slot as usize;
+                    if alive[s] != 0 {
+                        count += 1;
+                        acc = acc.wrapping_add(c0_slice[s]);
+                    }
+                });
+            } else {
+                let alive = &table.store.alive;
+                table.store.pk_index.range_each(lo, hi, |_k, slot| {
+                    let s = slot as usize;
+                    if alive[s] != 0 {
+                        count += 1;
+                    }
+                });
+            }
+            Ok((count, acc))
+        }
+        Plan::SelectIntFilter {
+            table_idx,
+            filter_col,
+            op,
+            rhs_src,
+            proj_cols,
+            ..
+        } => {
+            let rhs = rhs_src.eval(params)?;
+            let table = table_ref(tables, *table_idx)?;
+            let fslice = table.store.int_slice(*filter_col).unwrap();
+            let alive = &table.store.alive;
+            let c0_slice = table.store.int_slice(proj_cols[0]);
+            let n = alive.len();
+            let mut count: usize = 0;
+            let mut acc: i64 = 0;
+            let mut i: usize = 0;
+            if let Some(c0) = c0_slice {
+                while i < n {
+                    if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                        count += 1;
+                        acc = acc.wrapping_add(c0[i]);
+                    }
+                    i += 1;
+                }
+            } else {
+                while i < n {
+                    if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                        count += 1;
+                    }
+                    i += 1;
+                }
+            }
+            Ok((count, acc))
+        }
+        Plan::SelectTopKInt {
+            table_idx,
+            order_col,
+            desc,
+            limit,
+            proj_cols,
+            ..
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let winners = top_k_int_slots(table, *order_col, *desc, *limit);
+            let c0_idx = proj_cols[0];
+            let mut acc: i64 = 0;
+            let mut i = 0;
+            while i < winners.len() {
+                acc = acc.wrapping_add(read_col_i64(table, c0_idx, winners[i]));
+                i += 1;
+            }
+            Ok((winners.len(), acc))
+        }
+        Plan::SelectAggregate {
+            table_idx,
+            aggs,
+            selection,
+        } => {
+            let row = run_aggregate(tables, *table_idx, aggs, selection, params)?;
+            let c0 = row.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok((1, c0))
+        }
+        Plan::SelectFullScan {
+            table_idx,
+            proj_cols,
+            selection,
+            order_by,
+            limit,
+            ..
+        } => {
+            // Ultra-fast full scan when no WHERE, ORDER BY, LIMIT
+            if selection.is_none() && order_by.is_none() && limit.is_none() {
+                let table = table_ref(tables, *table_idx)?;
+                let alive = &table.store.alive;
+                let n = alive.len();
+                let mut count: usize = 0;
+                let mut acc: i64 = 0;
+                if let Some(c0) = table.store.int_slice(proj_cols[0]) {
+                    let mut i = 0;
+                    while i < n {
+                        if alive[i] != 0 {
+                            count += 1;
+                            acc = acc.wrapping_add(c0[i]);
+                        }
+                        i += 1;
+                    }
+                } else {
+                    count = table.store.live_count;
+                }
+                return Ok((count, acc));
+            }
+            match exec_select_plan(tables, plan, params)? {
+                QueryResult::Rows { rows, .. } => {
+                    let mut acc: i64 = 0;
+                    let mut i = 0;
+                    while i < rows.len() {
+                        acc = acc.wrapping_add(rows[i][0].as_i64().unwrap_or(0));
+                        i += 1;
+                    }
+                    Ok((rows.len(), acc))
+                }
+                _ => Ok((0, 0)),
+            }
+        }
+        _ => {
+        _ => Ok((0, 0)),
+    }
+}
+
+pub fn run_aggregate(
+    tables: &[Option<Table>],
+    table_idx: usize,
+    aggs: &[BoundAgg],
+    selection: &Option<Expr>,
+    params: &[ParamVal],
+) -> Result<Row, String> {
+    let table = table_ref(tables, table_idx)?;
+    let alive = &table.store.alive;
+    let n = alive.len();
+
+    // Fast path: unfiltered aggregates over contiguous integer columns
+    if selection.is_none() {
+        let mut out = Vec::with_capacity(aggs.len());
+        let mut a = 0;
+        while a < aggs.len() {
+            let agg = &aggs[a];
+            match agg.func {
+                AggFunc::CountAll | AggFunc::CountCol => {
+                    out.push(Value::Integer(table.store.live_count as i64));
+                }
+                AggFunc::Sum => {
+                    let col = agg.col.unwrap();
+                    if let Some(slice) = table.store.int_slice(col) {
+                        let sum = sum_int_column(slice, alive);
+                        out.push(Value::Integer(sum));
+                    } else if let Some(slice) = table.store.real_slice(col) {
+                        let mut sum: f64 = 0.0;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 { sum += slice[i]; }
+                            i += 1;
+                        }
+                        out.push(Value::Real(sum));
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+                AggFunc::Avg => {
+                    let col = agg.col.unwrap();
+                    let cnt = table.store.live_count;
+                    if cnt == 0 {
+                        out.push(Value::Null);
+                    } else if let Some(slice) = table.store.int_slice(col) {
+                        let sum = sum_int_column(slice, alive);
+                        out.push(Value::Real((sum as f64) / (cnt as f64)));
+                    } else if let Some(slice) = table.store.real_slice(col) {
+                        let mut sum: f64 = 0.0;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 { sum += slice[i]; }
+                            i += 1;
+                        }
+                        out.push(Value::Real(sum / (cnt as f64)));
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+                AggFunc::Min => {
+                    let col = agg.col.unwrap();
+                    if let Some(slice) = table.store.int_slice(col) {
+                        let mut best = i64::MAX;
+                        let mut found = false;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 {
+                                if !found || slice[i] < best {
+                                    best = slice[i];
+                                    found = true;
+                                }
+                            }
+                            i += 1;
+                        }
+                        out.push(if found { Value::Integer(best) } else { Value::Null });
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+                AggFunc::Max => {
+                    let col = agg.col.unwrap();
+                    if let Some(slice) = table.store.int_slice(col) {
+                        let mut best = i64::MIN;
+                        let mut found = false;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 {
+                                if !found || slice[i] > best {
+                                    best = slice[i];
+                                    found = true;
+                                }
+                            }
+                            i += 1;
+                        }
+                        out.push(if found { Value::Integer(best) } else { Value::Null });
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+            }
+            a += 1;
+        }
+        return Ok(out);
+    }
+
+    // General filtered aggregate
+    let expr = selection.as_ref().unwrap();
+    let mut counts = vec![0i64; aggs.len()];
+    let mut sums = vec![0i64; aggs.len()];
+    let mut mins = vec![i64::MAX; aggs.len()];
+    let mut maxs = vec![i64::MIN; aggs.len()];
+    let mut i = 0;
+    while i < n {
+        if alive[i] != 0 && eval_bool_expr(table, i, expr, params)? {
+            let mut a = 0;
+            while a < aggs.len() {
+                counts[a] += 1;
+                if let Some(col) = aggs[a].col {
+                    let v = read_col_i64(table, col, i);
+                    sums[a] = sums[a].wrapping_add(v);
+                    if v < mins[a] { mins[a] = v; }
+                    if v > maxs[a] { maxs[a] = v; }
+                }
+                a += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(aggs.len());
+    let mut a = 0;
+    while a < aggs.len() {
+        match aggs[a].func {
+            AggFunc::CountAll | AggFunc::CountCol => out.push(Value::Integer(counts[a])),
+            AggFunc::Sum => out.push(if counts[a] > 0 { Value::Integer(sums[a]) } else { Value::Null }),
+            AggFunc::Avg => out.push(if counts[a] > 0 {
+                Value::Real((sums[a] as f64) / (counts[a] as f64))
+            } else {
+                Value::Null
+            }),
+            AggFunc::Min => out.push(if counts[a] > 0 { Value::Integer(mins[a]) } else { Value::Null }),
+            AggFunc::Max => out.push(if counts[a] > 0 { Value::Integer(maxs[a]) } else { Value::Null }),
+        }
+        a += 1;
+    }
+    Ok(out)
+}
+}
+
+/// 4-way unrolled accumulation over contiguous integer column (fast path for SUM/AVG).
+
+pub fn sum_int_column(slice: &[i64], alive: &[u8]) -> i64 {
+    let n = alive.len();
+    let mut s0: i64 = 0;
+    let mut s1: i64 = 0;
+    let mut s2: i64 = 0;
+    let mut s3: i64 = 0;
+    let mut i: usize = 0;
+    let n4 = n & !3;
+    while i < n4 {
+        let m0 = (alive[i] as i64).wrapping_neg();
+        let m1 = (alive[i + 1] as i64).wrapping_neg();
+        let m2 = (alive[i + 2] as i64).wrapping_neg();
+        let m3 = (alive[i + 3] as i64).wrapping_neg();
+        s0 = s0.wrapping_add(slice[i] & m0);
+        s1 = s1.wrapping_add(slice[i + 1] & m1);
+        s2 = s2.wrapping_add(slice[i + 2] & m2);
+        s3 = s3.wrapping_add(slice[i + 3] & m3);
+        i += 4;
+    }
+    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+    while i < n {
+        if alive[i] != 0 {
+            total = total.wrapping_add(slice[i]);
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Single-pass fixed-size top-K selection over a contiguous integer column.
+/// Avoids sorting 100k rows for ORDER BY col [ASC|DESC] LIMIT K.
+pub fn top_k_int_slots(table: &Table, order_col: usize, desc: bool, k: usize) -> Vec<usize> {
+    let slice = table.store.int_slice(order_col).unwrap();
+    let alive = &table.store.alive;
+    let n = alive.len();
+
+    // Maintain sorted array of up to k (val, slot) pairs where index 0 is worst of the top-K
+    let mut heap: Vec<(i64, usize)> = Vec::with_capacity(k + 1);
+    let mut i: usize = 0;
+
+    if desc {
+        // Looking for K largest values; threshold is current smallest among top-K (heap[0].0)
+        while i < n {
+            if alive[i] != 0 {
+                let v = slice[i];
+                if heap.len() < k {
+                    heap.push((v, i));
+                    if heap.len() == k {
+                        // Bubble smallest to index 0
+                        min_to_front(&mut heap);
+                    }
+                } else if v > heap[0].0 {
+                    heap[0] = (v, i);
+                    min_to_front(&mut heap);
+                }
+            }
+            i += 1;
+        }
+        heap.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        // Looking for K smallest values; threshold is current largest among top-K (heap[0].0)
+        while i < n {
+            if alive[i] != 0 {
+                let v = slice[i];
+                if heap.len() < k {
+                    heap.push((v, i));
+                    if heap.len() == k {
+                        max_to_front(&mut heap);
+                    }
+                } else if v < heap[0].0 {
+                    heap[0] = (v, i);
+                    max_to_front(&mut heap);
+                }
+            }
+            i += 1;
+        }
+        heap.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let mut out = Vec::with_capacity(heap.len());
+    let mut j = 0;
+    while j < heap.len() {
+        out.push(heap[j].1);
+        j += 1;
+    }
+    out
+}
+
+pub fn min_to_front(arr: &mut [(i64, usize)]) {
+    let mut min_idx = 0;
+    let mut i = 1;
+    while i < arr.len() {
+        if arr[i].0 < arr[min_idx].0 {
+            min_idx = i;
+        }
+        i += 1;
+    }
+    if min_idx != 0 {
+        arr.swap(0, min_idx);
+    }
+}
+
+pub fn max_to_front(arr: &mut [(i64, usize)]) {
+    let mut max_idx = 0;
+    let mut i = 1;
+    while i < arr.len() {
+        if arr[i].0 > arr[max_idx].0 {
+            max_idx = i;
+        }
+        i += 1;
+    }
+    if max_idx != 0 {
+        arr.swap(0, max_idx);
+    }
+}
+
+pub fn read_col_i64(table: &Table, col: usize, slot: usize) -> i64 {
+    match &table.store.columns[col] {
+        ColumnStore::Integer(v) => v[slot],
+        ColumnStore::Real(v) => v[slot] as i64,
+        _ => 0,
+    }
+}
+
+pub fn eval_int_cmp(a: i64, op: BinOp, b: i64) -> bool {
+    match op {
+        BinOp::Eq => a == b,
+        BinOp::Ne => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Le => a <= b,
+        BinOp::Gt => a > b,
+        BinOp::Ge => a >= b,
+        _ => false,
+    }
+}
+
+pub fn match_int_source(expr: &Expr) -> Option<IntSource> {
+    match expr {
+        Expr::Literal(Literal::Integer(v)) => Some(IntSource::Const(*v)),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Integer(v)) => Some(IntSource::Const(-*v)),
+            _ => None,
+        },
+        Expr::Param(idx) => Some(IntSource::Param(*idx)),
+        _ => None,
+    }
+}
+
+pub fn match_col_int_cmp(table: &Table, expr: &Expr) -> Option<(usize, BinOp, IntSource)> {
+    if let Expr::Binary { left, op, right } = expr {
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if !is_cmp {
+            return None;
+        }
+        if let Expr::Column(name) = left.as_ref() {
+            let ci = table.schema.col_index(name)?;
+            let src = match_int_source(right.as_ref())?;
+            return Some((ci, *op, src));
+        }
+    }
+    None
+}
+
+pub fn match_col_int_between(table: &Table, expr: &Expr) -> Option<(usize, IntSource, IntSource)> {
+    if let Expr::Between { expr, low, high } = expr {
+        if let Expr::Column(name) = expr.as_ref() {
+            let ci = table.schema.col_index(name)?;
+            let lo = match_int_source(low.as_ref())?;
+            let hi = match_int_source(high.as_ref())?;
+            return Some((ci, lo, hi));
+        }
+    }
+    None
+}
+
+pub fn match_bulk_int_update(
+    table: &Table,
+    target_col: usize,
+    val_expr: &Expr,
+) -> Option<BulkIntUpdateOp> {
+    if let Some(src) = match_int_source(val_expr) {
+        return Some(BulkIntUpdateOp::Set(src));
+    }
+    if let Expr::Binary { left, op, right } = val_expr {
+        if let Expr::Column(name) = left.as_ref() {
+            if table.schema.col_index(name) == Some(target_col) {
+                if let Some(src) = match_int_source(right.as_ref()) {
+                    match op {
+                        BinOp::Add => return Some(BulkIntUpdateOp::AddSelf(src)),
+                        BinOp::Sub => return Some(BulkIntUpdateOp::SubSelf(src)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn eval_const_or_param_i64(expr: &Expr, params: &[ParamVal]) -> Result<i64, String> {
+    match expr {
+        Expr::Literal(Literal::Integer(v)) => Ok(*v),
+        Expr::UnaryNeg(inner) => Ok(-eval_const_or_param_i64(inner, params)?),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            params[*idx]
+                .as_i64()
+                .ok_or_else(|| format!("parameter ?{} is not an integer", idx + 1))
+        }
+        _ => Err("expected integer expression".to_string()),
+    }
+}
+
+pub fn eval_static_expr(expr: &Expr, params: &[ParamVal]) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::UnaryNeg(inner) => match eval_static_expr(inner, params)? {
+            Value::Integer(v) => Ok(Value::Integer(-v)),
+            Value::Real(v) => Ok(Value::Real(-v)),
+            _ => Err("cannot negate non-numeric value".to_string()),
+        },
+        _ => Err("unsupported expression in VALUES".to_string()),
+    }
+}
+
+pub fn eval_value_expr(
+    table: &Table,
+    slot: usize,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<Value, String> {
+    match expr {
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
+        Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
+        Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Param(idx) => {
+            if *idx >= params.len() {
+                return Err(format!("missing parameter ?{}", idx + 1));
+            }
+            Ok(params[*idx].to_value())
+        }
+        Expr::Column(name) => {
+            let ci = table
+                .schema
+                .col_index(name)
+                .ok_or_else(|| format!("no such column: {}", name))?;
+            Ok(table.read_value(ci, slot))
+        }
+        Expr::UnaryNeg(inner) => match eval_value_expr(table, slot, inner, params)? {
+            Value::Integer(v) => Ok(Value::Integer(-v)),
+            Value::Real(v) => Ok(Value::Real(-v)),
+            _ => Err("cannot negate non-numeric value".to_string()),
+        },
+        Expr::Binary { left, op, right } => {
+            let lv = eval_value_expr(table, slot, left, params)?;
+            let rv = eval_value_expr(table, slot, right, params)?;
+            match (lv, rv) {
+                (Value::Integer(a), Value::Integer(b)) => match op {
+                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
+                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
+                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
+                    BinOp::Div => {
+                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
+                    }
+                    _ => Err("invalid arithmetic operator".to_string()),
+                },
+                (a, b) => {
+                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
+                    match op {
+                        BinOp::Add => Ok(Value::Real(fa + fb)),
+                        BinOp::Sub => Ok(Value::Real(fa - fb)),
+                        BinOp::Mul => Ok(Value::Real(fa * fb)),
+                        BinOp::Div => Ok(Value::Real(fa / fb)),
+                        _ => Err("invalid arithmetic operator".to_string()),
+                    }
+                }
+            }
+        }
+        _ => Err("invalid value expression".to_string()),
+    }
+}
+
+pub fn eval_bool_expr(
+    table: &Table,
+    slot: usize,
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<bool, String> {
+    match expr {
+        Expr::Not(inner) => Ok(!eval_bool_expr(table, slot, inner, params)?),
+        Expr::Between { expr, low, high } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let lo = eval_value_expr(table, slot, low, params)?;
+            let hi = eval_value_expr(table, slot, high, params)?;
+            Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
+        }
+        Expr::Binary { left, op, right } => match op {
+            BinOp::And => Ok(eval_bool_expr(table, slot, left, params)?
+                && eval_bool_expr(table, slot, right, params)?),
+            BinOp::Or => Ok(eval_bool_expr(table, slot, left, params)?
+                || eval_bool_expr(table, slot, right, params)?),
+            _ => {
+                let lv = eval_value_expr(table, slot, left, params)?;
+                let rv = eval_value_expr(table, slot, right, params)?;
+                let ord = cmp_values(&lv, &rv);
+                Ok(match op {
+                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ord == std::cmp::Ordering::Less,
+                    BinOp::Le => ord != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    BinOp::Ge => ord != std::cmp::Ordering::Less,
+                    _ => false,
+                })
+            }
+        },
+        _ => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            Ok(v.as_i64().unwrap_or(0) != 0)
+        }
+    }
+}
+
+pub fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+        (Value::Real(x), Value::Real(y)) => {
+            if x < y { std::cmp::Ordering::Less }
+            else if x > y { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Integer(x), Value::Real(y)) => {
+            let fx = *x as f64;
+            if fx < *y { std::cmp::Ordering::Less }
+            else if fx > *y { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Real(x), Value::Integer(y)) => {
+            let fy = *y as f64;
+            if *x < fy { std::cmp::Ordering::Less }
+            else if *x > fy { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp::Ordering {
+    match &table.store.columns[col] {
+        ColumnStore::Integer(v) => v[a].cmp(&v[b]),
+        ColumnStore::Real(v) => {
+            if v[a] < v[b] { std::cmp::Ordering::Less }
+            else if v[a] > v[b] { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        }
+        ColumnStore::Text { .. } => {
+            table.store.columns[col].get_text(a).cmp(table.store.columns[col].get_text(b))
+        }
+        ColumnStore::Blob { .. } => {
+            table.store.columns[col].get_blob(a).cmp(table.store.columns[col].get_blob(b))
+        }
+    }
+}
+

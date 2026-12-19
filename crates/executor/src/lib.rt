@@ -1,14 +1,17 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-// executor: schema catalog, specialized direct query plans, transactions, and tests.
+// executor: schema catalog, planner, evaluator, specialized query engine, and tests.
 
 pub mod catalog;
 pub mod engine;
+pub mod eval;
+pub mod plan;
 pub mod tests;
 
 pub use catalog::{ParamVal, QueryResult, Row, Table, TableSchema, Value};
-pub use engine::{Database, PreparedStmt};
+pub use engine::Database;
+pub use plan::PreparedStmt;
 pub use tests::run_all_tests;
 
 pub fn page_size() -> usize {
