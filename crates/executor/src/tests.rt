@@ -39,6 +39,24 @@ pub fn run_all_tests() -> Result<usize, String> {
     test_wal_persistence()?;
     passed += 1;
 
+    test_secondary_indexes_and_unique()?;
+    passed += 1;
+
+    test_joins_inner_and_left()?;
+    passed += 1;
+
+    test_group_by_having_distinct_offset()?;
+    passed += 1;
+
+    test_expressions_like_in_is_null()?;
+    passed += 1;
+
+    test_alter_table_and_explain()?;
+    passed += 1;
+
+    test_wal_crash_recovery_and_checkpoint()?;
+    passed += 1;
+
     Ok(passed)
 }
 
@@ -331,5 +349,321 @@ fn test_wal_persistence() -> Result<(), String> {
 
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(wal_path);
+    Ok(())
+}
+
+fn test_secondary_indexes_and_unique() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, score INTEGER NOT NULL)")?;
+    db.exec("INSERT INTO users VALUES (1, 'a@x.com', 90)")?;
+    db.exec("INSERT INTO users VALUES (2, 'b@x.com', 50)")?;
+    db.exec("INSERT INTO users VALUES (3, 'c@x.com', 70)")?;
+    db.exec("INSERT INTO users VALUES (4, 'd@x.com', 70)")?;
+
+    db.exec("CREATE INDEX idx_score ON users (score)")?;
+    db.exec("CREATE UNIQUE INDEX idx_email ON users (email)")?;
+    db.exec("CREATE INDEX IF NOT EXISTS idx_score ON users (score)")?;
+
+    // Unique index violation on INSERT
+    let dup = db.exec("INSERT INTO users VALUES (5, 'a@x.com', 10)");
+    check(dup.is_err(), "duplicate UNIQUE index insert should error")?;
+
+    // Unique index violation on UPDATE
+    let dup_upd = db.exec("UPDATE users SET email = 'b@x.com' WHERE id = 1");
+    check(dup_upd.is_err(), "duplicate UNIQUE index update should error")?;
+
+    // Index equality lookup
+    match db.exec("SELECT id FROM users WHERE score = 70 ORDER BY id")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2, "score = 70 should match 2 rows")?;
+            check(rows[0][0] == Value::Integer(3) && rows[1][0] == Value::Integer(4), "score = 70 ids")?;
+        }
+        _ => return Err("expected rows for index eq".to_string()),
+    }
+
+    // Index range lookup (>, BETWEEN)
+    match db.exec("SELECT id FROM users WHERE score > 60 ORDER BY score DESC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 3, "score > 60 should match 3 rows")?;
+            check(rows[0][0] == Value::Integer(1), "top score > 60 should be id 1")?;
+        }
+        _ => return Err("expected rows for index gt".to_string()),
+    }
+    match db.exec("SELECT id FROM users WHERE score BETWEEN 50 AND 70")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 3, "score BETWEEN 50 AND 70 should match 3 rows")?;
+        }
+        _ => return Err("expected rows for index between".to_string()),
+    }
+
+    // Index ORDER BY scan
+    match db.exec("SELECT id FROM users ORDER BY score ASC LIMIT 2")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2 && rows[0][0] == Value::Integer(2), "ORDER BY score ASC")?;
+        }
+        _ => return Err("expected rows for index order".to_string()),
+    }
+
+    // Rollback preserves secondary index consistency
+    db.exec("BEGIN")?;
+    db.exec("UPDATE users SET score = 999 WHERE id = 2")?;
+    db.exec("DELETE FROM users WHERE id = 1")?;
+    db.exec("ROLLBACK")?;
+    match db.exec("SELECT id FROM users WHERE score = 999")? {
+        QueryResult::Rows { rows, .. } => check(rows.is_empty(), "rolled-back update not in index")?,
+        _ => return Err("expected rows".to_string()),
+    }
+    match db.exec("SELECT id FROM users WHERE email = 'a@x.com'")? {
+        QueryResult::Rows { rows, .. } => check(rows.len() == 1, "rolled-back delete restored in index")?,
+        _ => return Err("expected rows".to_string()),
+    }
+
+    db.exec("DROP INDEX idx_score")?;
+    db.exec("DROP INDEX IF EXISTS idx_score")?;
+    Ok(())
+}
+
+fn test_joins_inner_and_left() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER NOT NULL)")?;
+    db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL)")?;
+
+    db.exec("INSERT INTO users VALUES (1, 'alice', 100)")?;
+    db.exec("INSERT INTO users VALUES (2, 'bob', 60)")?;
+    db.exec("INSERT INTO users VALUES (3, 'carol', 80)")?;
+
+    db.exec("INSERT INTO orders VALUES (10, 1, 50)")?;
+    db.exec("INSERT INTO orders VALUES (11, 1, 75)")?;
+    db.exec("INSERT INTO orders VALUES (12, 2, 40)")?;
+
+    // Hash INNER JOIN with aliases & qualified columns
+    match db.exec("SELECT u.name, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id ORDER BY o.amount DESC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 3, "INNER JOIN should return 3 rows")?;
+            check(rows[0][0] == Value::Text("alice".to_string()) && rows[0][1] == Value::Integer(75), "top order")?;
+            check(rows[2][0] == Value::Text("bob".to_string()) && rows[2][1] == Value::Integer(40), "lowest order")?;
+        }
+        _ => return Err("expected rows for INNER JOIN".to_string()),
+    }
+
+    // Hash LEFT OUTER JOIN: carol has no orders -> NULL amount
+    match db.exec("SELECT u.name, o.amount FROM users u LEFT OUTER JOIN orders o ON u.id = o.user_id ORDER BY u.id ASC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 4, "LEFT JOIN should return 4 rows")?;
+            check(rows[3][0] == Value::Text("carol".to_string()) && rows[3][1] == Value::Null, "unmatched LEFT JOIN row should be NULL")?;
+        }
+        _ => return Err("expected rows for LEFT JOIN".to_string()),
+    }
+
+    // Nested-loop fallback for non-equi join predicate
+    match db.exec("SELECT u.name, o.id FROM users u JOIN orders o ON u.score > o.amount WHERE o.id = 11")? {
+        QueryResult::Rows { rows, .. } => {
+            // amount = 75 -> alice (100) and carol (80) have score > 75
+            check(rows.len() == 2, "non-equi join should match 2 users")?;
+        }
+        _ => return Err("expected rows for non-equi join".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_group_by_having_distinct_offset() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE emp (id INTEGER PRIMARY KEY, dept TEXT NOT NULL, salary INTEGER NOT NULL, bonus INTEGER)")?;
+    db.exec("INSERT INTO emp (id, dept, salary, bonus) VALUES (1, 'eng', 100, 20)")?;
+    db.exec("INSERT INTO emp (id, dept, salary, bonus) VALUES (2, 'eng', 140, NULL)")?;
+    db.exec("INSERT INTO emp (id, dept, salary, bonus) VALUES (3, 'sales', 80, 10)")?;
+    db.exec("INSERT INTO emp (id, dept, salary, bonus) VALUES (4, 'sales', 90, 15)")?;
+    db.exec("INSERT INTO emp (id, dept, salary, bonus) VALUES (5, 'hr', 70, 5)")?;
+
+    // GROUP BY + HAVING + COUNT(*) + COUNT(bonus) + SUM + MIN + MAX
+    match db.exec("SELECT dept, COUNT(*), COUNT(bonus), SUM(salary), MIN(salary), MAX(salary) FROM emp GROUP BY dept HAVING COUNT(*) >= 2 ORDER BY dept ASC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2, "HAVING COUNT(*) >= 2 should keep eng and sales")?;
+            check(rows[0][0] == Value::Text("eng".to_string()), "first dept eng")?;
+            check(rows[0][1] == Value::Integer(2), "eng count(*)")?;
+            check(rows[0][2] == Value::Integer(1), "eng count(bonus) skips NULL")?;
+            check(rows[0][3] == Value::Integer(240), "eng sum(salary)")?;
+            check(rows[0][4] == Value::Integer(100), "eng min(salary)")?;
+            check(rows[0][5] == Value::Integer(140), "eng max(salary)")?;
+            check(rows[1][0] == Value::Text("sales".to_string()), "second dept sales")?;
+            check(rows[1][3] == Value::Integer(170), "sales sum(salary)")?;
+        }
+        _ => return Err("expected rows for GROUP BY".to_string()),
+    }
+
+    // DISTINCT
+    match db.exec("SELECT DISTINCT dept FROM emp ORDER BY dept ASC")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 3, "DISTINCT dept should return 3 rows")?;
+            check(rows[0][0] == Value::Text("eng".to_string()), "distinct 0")?;
+            check(rows[1][0] == Value::Text("hr".to_string()), "distinct 1")?;
+            check(rows[2][0] == Value::Text("sales".to_string()), "distinct 2")?;
+        }
+        _ => return Err("expected rows for DISTINCT".to_string()),
+    }
+
+    // LIMIT + OFFSET
+    match db.exec("SELECT id FROM emp ORDER BY id ASC LIMIT 2 OFFSET 2")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2, "LIMIT 2 OFFSET 2 should return 2 rows")?;
+            check(rows[0][0] == Value::Integer(3) && rows[1][0] == Value::Integer(4), "offset rows 3,4")?;
+        }
+        _ => return Err("expected rows for OFFSET".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_expressions_like_in_is_null() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT)")?;
+    db.exec("INSERT INTO notes (id, title, body) VALUES (1, 'alpha', 'hello world')")?;
+    db.exec("INSERT INTO notes (id, title, body) VALUES (2, 'beta', NULL)")?;
+    db.exec("INSERT INTO notes (id, title, body) VALUES (3, 'alphabet', 'rust rattle')")?;
+    db.exec("INSERT INTO notes (id, title, body) VALUES (4, 'gamma', NULL)")?;
+
+    // LIKE with % and _
+    match db.exec("SELECT id FROM notes WHERE title LIKE 'alpha%' ORDER BY id")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2 && rows[0][0] == Value::Integer(1) && rows[1][0] == Value::Integer(3), "LIKE alpha%")?;
+        }
+        _ => return Err("expected rows for LIKE %".to_string()),
+    }
+    match db.exec("SELECT id FROM notes WHERE title LIKE 'b_ta'")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Integer(2), "LIKE b_ta")?;
+        }
+        _ => return Err("expected rows for LIKE _".to_string()),
+    }
+
+    // IN and NOT IN
+    match db.exec("SELECT id FROM notes WHERE id IN (1, 4) ORDER BY id")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2 && rows[0][0] == Value::Integer(1) && rows[1][0] == Value::Integer(4), "IN (1, 4)")?;
+        }
+        _ => return Err("expected rows for IN".to_string()),
+    }
+    match db.exec("SELECT id FROM notes WHERE id NOT IN (1, 2, 3)")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Integer(4), "NOT IN")?;
+        }
+        _ => return Err("expected rows for NOT IN".to_string()),
+    }
+
+    // IS NULL and IS NOT NULL
+    match db.exec("SELECT id FROM notes WHERE body IS NULL ORDER BY id")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2 && rows[0][0] == Value::Integer(2) && rows[1][0] == Value::Integer(4), "IS NULL")?;
+        }
+        _ => return Err("expected rows for IS NULL".to_string()),
+    }
+    match db.exec("SELECT id FROM notes WHERE body IS NOT NULL ORDER BY id")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 2 && rows[0][0] == Value::Integer(1) && rows[1][0] == Value::Integer(3), "IS NOT NULL")?;
+        }
+        _ => return Err("expected rows for IS NOT NULL".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_alter_table_and_explain() -> Result<(), String> {
+    let mut db = Database::open_memory();
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?;
+    db.exec("INSERT INTO items VALUES (1, 'bolt')")?;
+
+    db.exec("ALTER TABLE items ADD COLUMN tag TEXT")?;
+    match db.exec("SELECT tag FROM items WHERE id = 1")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows.len() == 1 && rows[0][0] == Value::Null, "existing row has NULL for added column")?;
+        }
+        _ => return Err("expected rows after ALTER TABLE".to_string()),
+    }
+    db.exec("UPDATE items SET tag = 'hardware' WHERE id = 1")?;
+    db.exec("INSERT INTO items VALUES (2, 'nut', 'fastener')")?;
+    match db.exec("SELECT tag FROM items WHERE id = 2")? {
+        QueryResult::Rows { rows, .. } => {
+            check(rows[0][0] == Value::Text("fastener".to_string()), "new row stores added column")?;
+        }
+        _ => return Err("expected rows".to_string()),
+    }
+
+    // EXPLAIN checks
+    match db.exec("EXPLAIN SELECT name FROM items WHERE id = 1")? {
+        QueryResult::Rows { rows, .. } => {
+            let detail = rows[0][1].as_str().unwrap_or("");
+            check(detail.contains("PRIMARY KEY"), "EXPLAIN PK lookup")?;
+        }
+        _ => return Err("expected EXPLAIN rows".to_string()),
+    }
+    db.exec("CREATE INDEX idx_items_name ON items (name)")?;
+    match db.exec("EXPLAIN SELECT id FROM items WHERE name = 'bolt'")? {
+        QueryResult::Rows { rows, .. } => {
+            let detail = rows[0][1].as_str().unwrap_or("");
+            check(detail.contains("USING INDEX idx_items_name"), "EXPLAIN secondary index lookup")?;
+        }
+        _ => return Err("expected EXPLAIN index rows".to_string()),
+    }
+
+    Ok(())
+}
+
+fn test_wal_crash_recovery_and_checkpoint() -> Result<(), String> {
+    let path = "/tmp/rattledb_recovery_test.db";
+    let wal_path = format!("{}-wal", path);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&wal_path);
+
+    {
+        let mut db = Database::open_file(path, DurabilityMode::WalFull)?;
+        db.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL)")?;
+        db.exec("CREATE UNIQUE INDEX idx_owner ON accounts (owner)")?;
+        db.exec("INSERT INTO accounts VALUES (1, 'alice', 500)")?;
+        db.exec("INSERT INTO accounts VALUES (2, 'bob', 300)")?;
+        db.exec("ALTER TABLE accounts ADD COLUMN tier TEXT")?;
+        db.exec("UPDATE accounts SET balance = 600, tier = 'gold' WHERE id = 1")?;
+        db.exec("DELETE FROM accounts WHERE id = 2")?;
+
+        // Simulate crash: begin transaction, write uncommitted row, flush WAL without COMMIT
+        db.exec("BEGIN")?;
+        db.exec("INSERT INTO accounts VALUES (3, 'ghost', 999, 'silver')")?;
+        db.wal.flush_buffer(true).map_err(|e| format!("flush error: {:?}", e))?;
+    }
+
+    // Reopen and verify committed state recovered & uncommitted ghost dropped
+    {
+        let mut db = Database::open_file(path, DurabilityMode::WalFull)?;
+        match db.exec("SELECT id, owner, balance, tier FROM accounts ORDER BY id")? {
+            QueryResult::Rows { rows, .. } => {
+                check(rows.len() == 1, "only committed row 1 should survive crash recovery")?;
+                check(rows[0][0] == Value::Integer(1), "recovered id")?;
+                check(rows[0][1] == Value::Text("alice".to_string()), "recovered owner")?;
+                check(rows[0][2] == Value::Integer(600), "recovered updated balance")?;
+                check(rows[0][3] == Value::Text("gold".to_string()), "recovered altered column")?;
+            }
+            _ => return Err("expected rows on recovery".to_string()),
+        }
+        // Verify UNIQUE index also survived recovery
+        let dup = db.exec("INSERT INTO accounts VALUES (9, 'alice', 1, 'bronze')");
+        check(dup.is_err(), "recovered UNIQUE index should enforce uniqueness")?;
+
+        // Checkpoint and compact WAL
+        db.exec("PRAGMA wal_checkpoint")?;
+    }
+
+    // Reopen after checkpoint
+    {
+        let mut db = Database::open_file(path, DurabilityMode::WalFull)?;
+        match db.exec("SELECT COUNT(*) FROM accounts")? {
+            QueryResult::Rows { rows, .. } => {
+                check(rows[0][0] == Value::Integer(1), "checkpointed DB preserves committed row")?;
+            }
+            _ => return Err("expected rows after checkpoint reopen".to_string()),
+        }
+    }
+
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&wal_path);
     Ok(())
 }
