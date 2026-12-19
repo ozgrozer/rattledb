@@ -1,0 +1,721 @@
+// RattleDB HTTP/JSON wire protocol server (v0.1) — see docs/wire-protocol.md.
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+use executor::{Database, QueryResult, Value};
+use sql_parser::{Statement, parse_script};
+use storage::DurabilityMode;
+use crate::http::{
+    HttpReadError, HttpRequest, HttpResponse, read_http_request, write_http_response,
+};
+use crate::json::{
+    JsonValue, base64_decode, base64_encode, is_finite_f64, parse_json, write_json_str,
+};
+
+const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
+const MIN_SAFE_JS_INT: i64 = -9_007_199_254_740_991;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub db_path: Option<String>,
+    pub token: Option<String>,
+    pub session_timeout_secs: u64,
+}
+
+impl ServerConfig {
+    pub fn default_config() -> ServerConfig {
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 5439,
+            db_path: None,
+            token: None,
+            session_timeout_secs: 30,
+        }
+    }
+}
+
+struct SessionState {
+    in_tx: bool,
+    last_used: Instant,
+}
+
+pub struct ServerState {
+    pub db: Database,
+    pub token: Option<String>,
+    pub session_timeout_secs: u64,
+    sessions: HashMap<String, SessionState>,
+    tx_owner: Option<String>,
+}
+
+impl ServerState {
+    pub fn new(db: Database, token: Option<String>, session_timeout_secs: u64) -> ServerState {
+        ServerState {
+            db,
+            token,
+            session_timeout_secs,
+            sessions: HashMap::new(),
+            tx_owner: None,
+        }
+    }
+
+    pub fn expire_idle_sessions(&mut self) {
+        let timeout = Duration::from_secs(self.session_timeout_secs);
+        let mut expired: Vec<String> = Vec::new();
+        for (sid, st) in self.sessions.iter() {
+            if st.last_used.elapsed() >= timeout {
+                expired.push(sid.clone());
+            }
+        }
+        let mut i = 0;
+        while i < expired.len() {
+            let sid = &expired[i];
+            if self.tx_owner.as_deref() == Some(sid.as_str()) {
+                let _ = self.db.exec("ROLLBACK");
+                self.tx_owner = None;
+            }
+            self.sessions.remove(sid.as_str());
+            i += 1;
+        }
+    }
+
+    pub fn handle_request(&mut self, req: &HttpRequest) -> HttpResponse {
+        self.expire_idle_sessions();
+
+        // GET /health does not require authentication
+        if req.path == "/health" {
+            if req.method != "GET" {
+                return error_response(405, "method not allowed", "METHOD_NOT_ALLOWED", None);
+            }
+            return HttpResponse::ok_json(
+                "{\"ok\":true,\"engine\":\"rattledb\",\"version\":\"0.1.0\",\"protocol\":1}"
+                    .to_string(),
+            );
+        }
+
+        // Check Bearer token authentication when configured
+        if let Some(ref expected) = self.token {
+            let authorized = match req.header("authorization") {
+                Some(h) => {
+                    if let Some(rest) = h.strip_prefix("Bearer ") {
+                        rest == expected.as_str()
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            if !authorized {
+                return error_response(401, "unauthorized", "UNAUTHORIZED", None);
+            }
+        }
+
+        match req.path.as_str() {
+            "/query" => {
+                if req.method != "POST" {
+                    return error_response(405, "method not allowed", "METHOD_NOT_ALLOWED", None);
+                }
+                self.handle_query(req)
+            }
+            "/batch" => {
+                if req.method != "POST" {
+                    return error_response(405, "method not allowed", "METHOD_NOT_ALLOWED", None);
+                }
+                self.handle_batch(req)
+            }
+            "/session" => {
+                if req.method != "DELETE" {
+                    return error_response(405, "method not allowed", "METHOD_NOT_ALLOWED", None);
+                }
+                self.handle_delete_session(req)
+            }
+            _ => error_response(404, "not found", "NOT_FOUND", None),
+        }
+    }
+
+    fn extract_session(&mut self, req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
+        let raw = match req.header("x-rattledb-session") {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        if !is_valid_session_id(raw) {
+            return Err(error_response(
+                400,
+                "invalid X-RattleDB-Session header",
+                "BAD_REQUEST",
+                None,
+            ));
+        }
+        let sid = raw.to_string();
+        if let Some(st) = self.sessions.get_mut(sid.as_str()) {
+            st.last_used = Instant::now();
+        } else {
+            self.sessions.insert(
+                sid.clone(),
+                SessionState {
+                    in_tx: false,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        Ok(Some(sid))
+    }
+
+    fn check_tx_lock(&self, session: Option<&str>) -> Result<(), HttpResponse> {
+        if let Some(ref owner) = self.tx_owner {
+            if session != Some(owner.as_str()) {
+                return Err(error_response(
+                    400,
+                    "another session holds an active transaction",
+                    "TX_BUSY",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_query(&mut self, req: &HttpRequest) -> HttpResponse {
+        let session = match self.extract_session(req) {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        if let Err(resp) = self.check_tx_lock(session.as_deref()) {
+            return resp;
+        }
+
+        let body_str = match std::str::from_utf8(&req.body) {
+            Ok(s) => s,
+            Err(_) => return error_response(400, "request body must be UTF-8", "BAD_REQUEST", None),
+        };
+        let json = match parse_json(body_str) {
+            Ok(v) => v,
+            Err(e) => return error_response(400, &format!("invalid JSON: {}", e), "BAD_REQUEST", None),
+        };
+        let (sql, params, method) = match decode_query_obj(&json) {
+            Ok(q) => q,
+            Err(e) => return error_response(400, &e, "BAD_REQUEST", None),
+        };
+
+        match self.execute_one(&sql, &params, &method, session.as_deref()) {
+            Ok(body) => HttpResponse::ok_json(body),
+            Err((code, msg)) => error_response(400, &msg, code, None),
+        }
+    }
+
+    fn handle_batch(&mut self, req: &HttpRequest) -> HttpResponse {
+        let session = match self.extract_session(req) {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        if let Err(resp) = self.check_tx_lock(session.as_deref()) {
+            return resp;
+        }
+
+        let body_str = match std::str::from_utf8(&req.body) {
+            Ok(s) => s,
+            Err(_) => return error_response(400, "request body must be UTF-8", "BAD_REQUEST", None),
+        };
+        let json = match parse_json(body_str) {
+            Ok(v) => v,
+            Err(e) => return error_response(400, &format!("invalid JSON: {}", e), "BAD_REQUEST", None),
+        };
+        let queries_arr = match json.get("queries").and_then(|v| v.as_array()) {
+            Some(a) => a,
+            None => return error_response(400, "missing 'queries' array", "BAD_REQUEST", None),
+        };
+
+        let mut decoded: Vec<(String, Vec<Value>, String)> = Vec::with_capacity(queries_arr.len());
+        let mut i = 0;
+        while i < queries_arr.len() {
+            match decode_query_obj(&queries_arr[i]) {
+                Ok(q) => decoded.push(q),
+                Err(e) => return error_response(400, &e, "BAD_REQUEST", Some(i)),
+            }
+            i += 1;
+        }
+
+        // Reject transaction control inside /batch
+        let mut parsed_stmts: Vec<Statement> = Vec::with_capacity(decoded.len());
+        let mut j = 0;
+        while j < decoded.len() {
+            let stmts = match parse_script(&decoded[j].0) {
+                Ok(s) => s,
+                Err(e) => {
+                    return error_response(
+                        400,
+                        &format!("parse error at {}: {}", e.pos, e.message),
+                        "SQL_ERROR",
+                        Some(j),
+                    );
+                }
+            };
+            if stmts.len() != 1 {
+                return error_response(
+                    400,
+                    "each batch entry must contain exactly one SQL statement",
+                    "BAD_REQUEST",
+                    Some(j),
+                );
+            }
+            if is_tx_control(&stmts[0]) {
+                return error_response(
+                    400,
+                    "transaction control statements are not allowed inside /batch",
+                    "BAD_REQUEST",
+                    Some(j),
+                );
+            }
+            parsed_stmts.push(stmts.into_iter().next().unwrap());
+            j += 1;
+        }
+
+        let in_existing_tx = match session.as_deref() {
+            Some(sid) => self.tx_owner.as_deref() == Some(sid),
+            None => false,
+        };
+
+        if in_existing_tx {
+            if let Err(e) = self.db.exec("SAVEPOINT __rattledb_batch") {
+                return error_response(500, &e, "INTERNAL_ERROR", None);
+            }
+        } else if let Err(e) = self.db.exec("BEGIN") {
+            return error_response(500, &e, "INTERNAL_ERROR", None);
+        }
+
+        let mut results_json = String::from("{\"results\":[");
+        let mut k = 0;
+        while k < parsed_stmts.len() {
+            let stmt = parsed_stmts[k].clone();
+            let params = &decoded[k].1;
+            let method = decoded[k].2.as_str();
+            match self.db.exec_statement_with_params(stmt, params) {
+                Ok(qr) => {
+                    if k > 0 {
+                        results_json.push(',');
+                    }
+                    let one = format_query_result(
+                        &qr,
+                        method,
+                        self.db.last_changes,
+                        self.db.last_insert_rowid,
+                    );
+                    results_json.push_str(&one);
+                }
+                Err(e) => {
+                    if in_existing_tx {
+                        let _ = self.db.exec("ROLLBACK TO SAVEPOINT __rattledb_batch");
+                        let _ = self.db.exec("RELEASE SAVEPOINT __rattledb_batch");
+                    } else {
+                        let _ = self.db.exec("ROLLBACK");
+                    }
+                    return error_response(400, &e, "SQL_ERROR", Some(k));
+                }
+            }
+            k += 1;
+        }
+
+        if in_existing_tx {
+            if let Err(e) = self.db.exec("RELEASE SAVEPOINT __rattledb_batch") {
+                return error_response(500, &e, "INTERNAL_ERROR", None);
+            }
+        } else if let Err(e) = self.db.exec("COMMIT") {
+            return error_response(500, &e, "INTERNAL_ERROR", None);
+        }
+
+        results_json.push_str("]}");
+        HttpResponse::ok_json(results_json)
+    }
+
+    fn handle_delete_session(&mut self, req: &HttpRequest) -> HttpResponse {
+        let sid = match req.header("x-rattledb-session") {
+            Some(s) if is_valid_session_id(s) => s.to_string(),
+            Some(_) => {
+                return error_response(
+                    400,
+                    "invalid X-RattleDB-Session header",
+                    "BAD_REQUEST",
+                    None,
+                );
+            }
+            None => return HttpResponse::ok_json("{\"ok\":true}".to_string()),
+        };
+        if self.tx_owner.as_deref() == Some(sid.as_str()) {
+            let _ = self.db.exec("ROLLBACK");
+            self.tx_owner = None;
+        }
+        self.sessions.remove(sid.as_str());
+        HttpResponse::ok_json("{\"ok\":true}".to_string())
+    }
+
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        method: &str,
+        session: Option<&str>,
+    ) -> Result<String, (&'static str, String)> {
+        let stmts = parse_script(sql)
+            .map_err(|e| ("SQL_ERROR", format!("parse error at {}: {}", e.pos, e.message)))?;
+        if stmts.is_empty() {
+            return Err(("BAD_REQUEST", "empty SQL statement".to_string()));
+        }
+        if stmts.len() > 1 {
+            return Err((
+                "BAD_REQUEST",
+                "multi-statement sql is not allowed in /query; use /batch".to_string(),
+            ));
+        }
+
+        let stmt = stmts.into_iter().next().unwrap();
+        match &stmt {
+            Statement::Begin => {
+                let sid = match session {
+                    Some(s) => s,
+                    None => {
+                        return Err((
+                            "NO_SESSION",
+                            "BEGIN requires an X-RattleDB-Session header".to_string(),
+                        ));
+                    }
+                };
+                if let Some(st) = self.sessions.get(sid) {
+                    if st.in_tx {
+                        return Err((
+                            "SQL_ERROR",
+                            "cannot start a transaction within a transaction".to_string(),
+                        ));
+                    }
+                }
+                self.db.exec_statement(Statement::Begin).map_err(|e| ("SQL_ERROR", e))?;
+                if let Some(st) = self.sessions.get_mut(sid) {
+                    st.in_tx = true;
+                }
+                self.tx_owner = Some(sid.to_string());
+                return Ok(format_query_result(
+                    &QueryResult::Ok,
+                    method,
+                    0,
+                    self.db.last_insert_rowid,
+                ));
+            }
+            Statement::Commit => {
+                let sid = match session {
+                    Some(s) if self.tx_owner.as_deref() == Some(s) => s,
+                    _ => {
+                        return Err((
+                            "SQL_ERROR",
+                            "cannot commit - no transaction is active".to_string(),
+                        ));
+                    }
+                };
+                self.db.exec_statement(Statement::Commit).map_err(|e| ("SQL_ERROR", e))?;
+                if let Some(st) = self.sessions.get_mut(sid) {
+                    st.in_tx = false;
+                }
+                self.tx_owner = None;
+                return Ok(format_query_result(
+                    &QueryResult::Ok,
+                    method,
+                    0,
+                    self.db.last_insert_rowid,
+                ));
+            }
+            Statement::Rollback => {
+                let sid = match session {
+                    Some(s) if self.tx_owner.as_deref() == Some(s) => s,
+                    _ => {
+                        return Err((
+                            "SQL_ERROR",
+                            "cannot rollback - no transaction is active".to_string(),
+                        ));
+                    }
+                };
+                self.db.exec_statement(Statement::Rollback).map_err(|e| ("SQL_ERROR", e))?;
+                if let Some(st) = self.sessions.get_mut(sid) {
+                    st.in_tx = false;
+                }
+                self.tx_owner = None;
+                return Ok(format_query_result(
+                    &QueryResult::Ok,
+                    method,
+                    0,
+                    self.db.last_insert_rowid,
+                ));
+            }
+            _ => {}
+        }
+
+        let is_dml = matches!(
+            &stmt,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        );
+        let qr = self
+            .db
+            .exec_statement_with_params(stmt, params)
+            .map_err(|e| ("SQL_ERROR", e))?;
+        let changes = if is_dml { self.db.last_changes } else { 0 };
+        Ok(format_query_result(
+            &qr,
+            method,
+            changes,
+            self.db.last_insert_rowid,
+        ))
+    }
+}
+
+fn is_valid_session_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_tx_control(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::RollbackToSavepoint(_)
+    )
+}
+
+fn decode_query_obj(obj: &JsonValue) -> Result<(String, Vec<Value>, String), String> {
+    let sql = obj
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing string field 'sql'".to_string())?
+        .to_string();
+
+    let method = match obj.get("method") {
+        None | Some(JsonValue::Null) => "all".to_string(),
+        Some(JsonValue::Str(s)) => match s.as_str() {
+            "all" | "get" | "run" | "values" => s.clone(),
+            other => return Err(format!("invalid method '{}'", other)),
+        },
+        _ => return Err("field 'method' must be a string".to_string()),
+    };
+
+    let mut params: Vec<Value> = Vec::new();
+    if let Some(pval) = obj.get("params") {
+        match pval {
+            JsonValue::Null => {}
+            JsonValue::Array(arr) => {
+                let mut i = 0;
+                while i < arr.len() {
+                    params.push(decode_param(&arr[i])?);
+                    i += 1;
+                }
+            }
+            _ => return Err("field 'params' must be an array".to_string()),
+        }
+    }
+
+    Ok((sql, params, method))
+}
+
+fn is_bigint_decimal_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    let start = if !b.is_empty() && b[0] == b'-' { 1 } else { 0 };
+    if b.len() - start < 16 {
+        return false;
+    }
+    let mut i = start;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn decode_param(v: &JsonValue) -> Result<Value, String> {
+    match v {
+        JsonValue::Null => Ok(Value::Null),
+        JsonValue::Bool(b) => Ok(Value::Integer(if *b { 1 } else { 0 })),
+        JsonValue::Int(n) => Ok(Value::Integer(*n)),
+        JsonValue::Float(f) => Ok(Value::Real(*f)),
+        JsonValue::Str(s) => {
+            if is_bigint_decimal_str(s) {
+                if let Ok(n) = s.parse::<i64>() {
+                    return Ok(Value::Integer(n));
+                }
+            }
+            Ok(Value::Text(s.clone()))
+        }
+        JsonValue::Object(_) => {
+            if let Some(JsonValue::Str(b64)) = v.get("$blob") {
+                let bytes = base64_decode(b64)?;
+                Ok(Value::Blob(bytes))
+            } else {
+                Err("unsupported object parameter (expected { \"$blob\": \"...\" })".to_string())
+            }
+        }
+        JsonValue::Array(_) => Err("unsupported array parameter".to_string()),
+    }
+}
+
+fn write_sql_value_json(out: &mut String, val: &Value) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Integer(n) => {
+            if *n >= MIN_SAFE_JS_INT && *n <= MAX_SAFE_JS_INT {
+                out.push_str(&format!("{}", n));
+            } else {
+                out.push('"');
+                out.push_str(&format!("{}", n));
+                out.push('"');
+            }
+        }
+        Value::Real(f) => {
+            if is_finite_f64(*f) {
+                out.push_str(&format!("{}", f));
+            } else {
+                out.push_str("null");
+            }
+        }
+        Value::Text(s) => write_json_str(out, s),
+        Value::Blob(b) => {
+            out.push_str("{\"$blob\":");
+            write_json_str(out, &base64_encode(b));
+            out.push('}');
+        }
+    }
+}
+
+fn format_query_result(
+    qr: &QueryResult,
+    method: &str,
+    changes: usize,
+    last_insert_rowid: i64,
+) -> String {
+    let mut out = String::new();
+    out.push_str("{\"rows\":[");
+    let mut cols: &[String] = &[];
+    if let QueryResult::Rows { columns, rows } = qr {
+        cols = columns.as_slice();
+        let limit = if method == "get" && rows.len() > 1 {
+            1
+        } else {
+            rows.len()
+        };
+        let mut r = 0;
+        while r < limit {
+            if r > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            let mut c = 0;
+            while c < rows[r].len() {
+                if c > 0 {
+                    out.push(',');
+                }
+                write_sql_value_json(&mut out, &rows[r][c]);
+                c += 1;
+            }
+            out.push(']');
+            r += 1;
+        }
+    }
+    out.push_str("],\"columns\":[");
+    let mut i = 0;
+    while i < cols.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, &cols[i]);
+        i += 1;
+    }
+    out.push_str("],\"changes\":");
+    out.push_str(&format!("{}", changes));
+    out.push_str(",\"lastInsertRowid\":");
+    out.push_str(&format!("{}", last_insert_rowid));
+    out.push('}');
+    out
+}
+
+pub fn error_response(
+    status: u16,
+    msg: &str,
+    code: &str,
+    index: Option<usize>,
+) -> HttpResponse {
+    let mut out = String::from("{\"error\":");
+    write_json_str(&mut out, msg);
+    out.push_str(",\"code\":");
+    write_json_str(&mut out, code);
+    if let Some(idx) = index {
+        out.push_str(&format!(",\"index\":{}", idx));
+    }
+    out.push('}');
+    HttpResponse::json(status, out)
+}
+
+pub fn serve(config: ServerConfig) -> Result<(), String> {
+    let db = match &config.db_path {
+        Some(p) if p != ":memory:" => Database::open_file(p, DurabilityMode::WalNormal)?,
+        _ => Database::open_memory(),
+    };
+    let mut state = ServerState::new(db, config.token.clone(), config.session_timeout_secs);
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(addr.as_str())
+        .map_err(|e| format!("failed to bind {}: {:?}", addr, e))?;
+
+    println!("RattleDB wire server listening on http://{}", addr);
+
+    loop {
+        let (mut stream, _peer) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("accept error: {:?}", e);
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut carry: Vec<u8> = Vec::new();
+
+        loop {
+            match read_http_request(&mut stream, &mut carry) {
+                Ok(Some(req)) => {
+                    let keep_alive = req.keep_alive;
+                    let resp = state.handle_request(&req);
+                    if write_http_response(&mut stream, &resp, keep_alive).is_err() {
+                        break;
+                    }
+                    if !keep_alive {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(HttpReadError::PayloadTooLarge(msg)) => {
+                    let resp = error_response(413, &msg, "PAYLOAD_TOO_LARGE", None);
+                    let _ = write_http_response(&mut stream, &resp, false);
+                    break;
+                }
+                Err(HttpReadError::BadRequest(msg)) => {
+                    let resp = error_response(400, &msg, "BAD_REQUEST", None);
+                    let _ = write_http_response(&mut stream, &resp, false);
+                    break;
+                }
+                Err(HttpReadError::Io(_)) => break,
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 // cli: interactive/script SQL runner, correctness test runner (--test),
-// and 14-benchmark head-to-head driver (--bench).
+// 14-benchmark head-to-head driver (--bench), and HTTP/JSON wire server (--serve).
 
 pub mod bench;
 
@@ -10,6 +10,7 @@ use std::env;
 use std::io;
 use std::process;
 use executor::{Database, QueryResult, run_all_tests};
+use server::{ServerConfig, run_server_tests, serve};
 use sql_parser::parse_script;
 use storage::DurabilityMode;
 
@@ -23,6 +24,11 @@ pub fn run_cli() {
     let mut sql_cmd: Option<String> = None;
     let mut run_tests = false;
     let mut run_bench = false;
+    let mut run_serve = false;
+    let mut serve_host = "127.0.0.1".to_string();
+    let mut serve_port: u16 = 5439;
+    let mut serve_token: Option<String> = None;
+    let mut session_timeout_secs: u64 = 30;
     let mut bench_mode: Option<DurabilityMode> = None;
     let mut bench_json: Option<String> = None;
 
@@ -37,6 +43,58 @@ pub fn run_cli() {
             "--bench" => {
                 run_bench = true;
                 i += 1;
+            }
+            "--serve" => {
+                run_serve = true;
+                i += 1;
+            }
+            "--host" => {
+                if i + 1 < args.len() {
+                    serve_host = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    eprintln!("--host requires an address");
+                    process::exit(1);
+                }
+            }
+            "--port" => {
+                if i + 1 < args.len() {
+                    match args[i + 1].parse::<u16>() {
+                        Ok(p) => serve_port = p,
+                        Err(_) => {
+                            eprintln!("invalid --port: {}", args[i + 1]);
+                            process::exit(1);
+                        }
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("--port requires a port number");
+                    process::exit(1);
+                }
+            }
+            "--token" => {
+                if i + 1 < args.len() {
+                    serve_token = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    eprintln!("--token requires a secret value");
+                    process::exit(1);
+                }
+            }
+            "--session-timeout" => {
+                if i + 1 < args.len() {
+                    match args[i + 1].parse::<u64>() {
+                        Ok(s) => session_timeout_secs = s,
+                        Err(_) => {
+                            eprintln!("invalid --session-timeout: {}", args[i + 1]);
+                            process::exit(1);
+                        }
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("--session-timeout requires seconds");
+                    process::exit(1);
+                }
             }
             "--bench-mode" => {
                 if i + 1 < args.len() {
@@ -104,9 +162,33 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
-        if !run_bench && sql_cmd.is_none() {
+        match run_server_tests() {
+            Ok(n) => {
+                println!("RattleDB wire server test suite: {}/{} test groups PASSED", n, n);
+            }
+            Err(e) => {
+                eprintln!("RattleDB wire server test suite FAILED: {}", e);
+                process::exit(1);
+            }
+        }
+        if !run_bench && !run_serve && sql_cmd.is_none() {
             return;
         }
+    }
+
+    if run_serve {
+        let cfg = ServerConfig {
+            host: serve_host,
+            port: serve_port,
+            db_path,
+            token: serve_token,
+            session_timeout_secs,
+        };
+        if let Err(e) = serve(cfg) {
+            eprintln!("server error: {}", e);
+            process::exit(1);
+        }
+        return;
     }
 
     if run_bench {
@@ -119,14 +201,14 @@ pub fn run_cli() {
     }
 
     let mut db = match db_path {
-        Some(ref p) => match Database::open_file(p, DurabilityMode::WalNormal) {
+        Some(ref p) if p != ":memory:" => match Database::open_file(p, DurabilityMode::WalNormal) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("failed to open database: {}", e);
                 process::exit(1);
             }
         },
-        None => Database::open_memory(),
+        _ => Database::open_memory(),
     };
 
     if let Some(script) = sql_cmd {
@@ -199,11 +281,16 @@ fn print_result(res: &QueryResult) {
 
 fn print_usage() {
     println!("Usage: rattledb [OPTIONS]");
-    println!("  --test                      Run the full SQL correctness test suite");
+    println!("  --serve                     Start the local HTTP/JSON wire protocol server");
+    println!("  --host <addr>               Bind address for --serve (default: 127.0.0.1)");
+    println!("  --port <port>               Port for --serve (default: 5439)");
+    println!("  --token <secret>            Require Authorization: Bearer <secret> on --serve");
+    println!("  --session-timeout <secs>    Idle transaction session timeout (default: 30)");
+    println!("  --test                      Run the full SQL and wire server test suites");
     println!("  --bench                     Run the 14 SQLite-comparison benchmarks");
     println!("  --bench-mode <mode>         Run one mode: memory | wal_normal | wal_full");
     println!("  --bench-json <path>         Write benchmark results to a JSON file");
-    println!("  --db <path>                 Open an on-disk database file");
+    println!("  --db <path | :memory:>      Open an on-disk or in-memory database");
     println!("  -c <sql>                    Execute SQL statements and exit");
     println!("  -h, --help                  Show this help");
 }

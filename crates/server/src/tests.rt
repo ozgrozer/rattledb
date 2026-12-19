@@ -1,0 +1,274 @@
+// Unit and end-to-end handler tests for RattleDB's HTTP/JSON wire server.
+
+use executor::Database;
+use crate::handler::ServerState;
+use crate::http::{
+    HttpRequest, HttpResponse, format_http_response, parse_http_request_from_bytes,
+};
+use crate::json::{JsonValue, base64_decode, base64_encode, parse_json, to_json_string};
+
+fn make_req(method: &str, path: &str, headers: Vec<(&str, &str)>, body: &str) -> HttpRequest {
+    let mut hdrs = Vec::with_capacity(headers.len());
+    let mut i = 0;
+    while i < headers.len() {
+        hdrs.push((headers[i].0.to_string(), headers[i].1.to_string()));
+        i += 1;
+    }
+    HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: hdrs,
+        body: body.as_bytes().to_vec(),
+        keep_alive: true,
+    }
+}
+
+fn assert_status(resp: &HttpResponse, expected: u16, label: &str) -> Result<(), String> {
+    if resp.status != expected {
+        return Err(format!(
+            "{}: expected HTTP {}, got {} (body: {})",
+            label, expected, resp.status, resp.body
+        ));
+    }
+    Ok(())
+}
+
+fn test_json_and_base64() -> Result<(), String> {
+    let raw = "{\"sql\":\"select \\\"id\\\" from users where a = ?\",\"params\":[1,-42,3.5,true,false,null,\"hi\\nthere\"],\"method\":\"all\"}";
+    let parsed = parse_json(raw)?;
+    if parsed.get("method").and_then(|v| v.as_str()) != Some("all") {
+        return Err("json method mismatch".to_string());
+    }
+    let params = parsed.get("params").and_then(|v| v.as_array()).ok_or("missing params")?;
+    if params.len() != 7 {
+        return Err(format!("expected 7 params, got {}", params.len()));
+    }
+    if params[0] != JsonValue::Int(1) || params[1] != JsonValue::Int(-42) {
+        return Err("json int mismatch".to_string());
+    }
+    if params[3] != JsonValue::Bool(true) || params[4] != JsonValue::Bool(false) || params[5] != JsonValue::Null {
+        return Err("json bool/null mismatch".to_string());
+    }
+    let roundtrip = to_json_string(&parsed);
+    let reparsed = parse_json(&roundtrip)?;
+    if reparsed != parsed {
+        return Err("json roundtrip mismatch".to_string());
+    }
+
+    let sample = b"RattleDB wire blob 0123456789!";
+    let enc = base64_encode(sample);
+    let dec = base64_decode(&enc)?;
+    if dec.as_slice() != sample {
+        return Err("base64 roundtrip mismatch".to_string());
+    }
+    Ok(())
+}
+
+fn test_http_framing() -> Result<(), String> {
+    let body = "{\"sql\":\"SELECT 1\"}";
+    let raw = format!(
+        "POST /query?foo=1 HTTP/1.1\r\nHost: 127.0.0.1:5439\r\nX-RattleDB-Session: sess-1\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let parsed = parse_http_request_from_bytes(raw.as_bytes())
+        .map_err(|e| format!("http parse error: {:?}", e))?
+        .ok_or("expected complete http request")?;
+    let (req, consumed) = parsed;
+    if consumed != raw.len() {
+        return Err("consumed byte count mismatch".to_string());
+    }
+    if req.method != "POST" || req.path != "/query" {
+        return Err(format!("unexpected method/path: {} {}", req.method, req.path));
+    }
+    if req.header("x-rattledb-session") != Some("sess-1") {
+        return Err("case-insensitive header lookup failed".to_string());
+    }
+    if !req.keep_alive {
+        return Err("expected HTTP/1.1 keep-alive".to_string());
+    }
+
+    // Partial request should return Ok(None)
+    let partial = parse_http_request_from_bytes(&raw.as_bytes()[..raw.len() - 3])
+        .map_err(|e| format!("unexpected error on partial: {:?}", e))?;
+    if partial.is_some() {
+        return Err("expected None for partial HTTP body".to_string());
+    }
+
+    let resp = HttpResponse::ok_json("{\"ok\":true}".to_string());
+    let wire = format_http_response(&resp, true);
+    let wire_str = std::str::from_utf8(&wire).map_err(|_| "invalid utf8 response")?;
+    if !wire_str.starts_with("HTTP/1.1 200 OK\r\n") || !wire_str.contains("Content-Length: 11\r\n") {
+        return Err(format!("unexpected formatted response: {}", wire_str));
+    }
+    Ok(())
+}
+
+fn test_auth_and_routing() -> Result<(), String> {
+    let mut state = ServerState::new(Database::open_memory(), Some("secret-token".to_string()), 30);
+
+    // /health bypasses auth
+    let r = state.handle_request(&make_req("GET", "/health", vec![], ""));
+    assert_status(&r, 200, "health")?;
+    let h = parse_json(&r.body)?;
+    if h.get("ok") != Some(&JsonValue::Bool(true)) || h.get("engine").and_then(|v| v.as_str()) != Some("rattledb") {
+        return Err(format!("unexpected health payload: {}", r.body));
+    }
+
+    // Missing token -> 401
+    let r401 = state.handle_request(&make_req("POST", "/query", vec![], "{\"sql\":\"SELECT 1\"}"));
+    assert_status(&r401, 401, "missing token")?;
+
+    // Wrong token -> 401
+    let r401b = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![("Authorization", "Bearer wrong")],
+        "{\"sql\":\"SELECT 1\"}",
+    ));
+    assert_status(&r401b, 401, "wrong token")?;
+
+    // Unknown path -> 404
+    let r404 = state.handle_request(&make_req(
+        "GET",
+        "/nope",
+        vec![("Authorization", "Bearer secret-token")],
+        "",
+    ));
+    assert_status(&r404, 404, "unknown path")?;
+
+    // Wrong method -> 405
+    let r405 = state.handle_request(&make_req(
+        "GET",
+        "/query",
+        vec![("Authorization", "Bearer secret-token")],
+        "",
+    ));
+    assert_status(&r405, 405, "wrong method")?;
+    Ok(())
+}
+
+fn test_query_batch_and_sessions() -> Result<(), String> {
+    let mut state = ServerState::new(Database::open_memory(), None, 30);
+
+    // Create table
+    let r = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![],
+        "{\"sql\":\"CREATE TABLE \\\"users\\\" (\\\"id\\\" INTEGER PRIMARY KEY AUTOINCREMENT, \\\"name\\\" TEXT NOT NULL, \\\"active\\\" INTEGER DEFAULT 1)\"}",
+    ));
+    assert_status(&r, 200, "create table")?;
+
+    // Insert with params and RETURNING
+    let r = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![],
+        "{\"sql\":\"INSERT INTO \\\"users\\\" (\\\"name\\\", \\\"active\\\") VALUES (?, ?) RETURNING \\\"id\\\", \\\"name\\\", \\\"active\\\"\",\"params\":[\"Ada\",true],\"method\":\"all\"}",
+    ));
+    assert_status(&r, 200, "insert returning")?;
+    let j = parse_json(&r.body)?;
+    if j.get("changes") != Some(&JsonValue::Int(1)) || j.get("lastInsertRowid") != Some(&JsonValue::Int(1)) {
+        return Err(format!("unexpected insert metadata: {}", r.body));
+    }
+    let rows = j.get("rows").and_then(|v| v.as_array()).ok_or("missing rows")?;
+    if rows.len() != 1 {
+        return Err(format!("expected 1 returning row, got {}", rows.len()));
+    }
+
+    // Multi-statement rejected on /query
+    let rmulti = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![],
+        "{\"sql\":\"SELECT * FROM users; SELECT * FROM users\"}",
+    ));
+    assert_status(&rmulti, 400, "multi-statement rejected")?;
+
+    // BEGIN without session rejected
+    let rnosess = state.handle_request(&make_req("POST", "/query", vec![], "{\"sql\":\"BEGIN\"}"));
+    assert_status(&rnosess, 400, "BEGIN without session")?;
+
+    // Atomic /batch commit
+    let rbatch = state.handle_request(&make_req(
+        "POST",
+        "/batch",
+        vec![],
+        "{\"queries\":[{\"sql\":\"INSERT INTO \\\"users\\\" (\\\"name\\\") VALUES (?)\",\"params\":[\"Grace\"]},{\"sql\":\"SELECT \\\"id\\\", \\\"name\\\" FROM \\\"users\\\" ORDER BY \\\"id\\\" ASC\",\"params\":[],\"method\":\"all\"}]}",
+    ));
+    assert_status(&rbatch, 200, "batch commit")?;
+    let bj = parse_json(&rbatch.body)?;
+    let bres = bj.get("results").and_then(|v| v.as_array()).ok_or("missing batch results")?;
+    if bres.len() != 2 {
+        return Err(format!("expected 2 batch results, got {}", bres.len()));
+    }
+
+    // Atomic /batch rollback on failure (index = 1)
+    let rbfail = state.handle_request(&make_req(
+        "POST",
+        "/batch",
+        vec![],
+        "{\"queries\":[{\"sql\":\"INSERT INTO \\\"users\\\" (\\\"name\\\") VALUES (?)\",\"params\":[\"ShouldRollback\"]},{\"sql\":\"INSERT INTO \\\"no_such_table\\\" VALUES (1)\"}]}",
+    ));
+    assert_status(&rbfail, 400, "batch rollback")?;
+    let bfj = parse_json(&rbfail.body)?;
+    if bfj.get("index") != Some(&JsonValue::Int(1)) {
+        return Err(format!("expected batch failure index 1: {}", rbfail.body));
+    }
+
+    // Session interactive transaction + DELETE /session rollback
+    let rb = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![("X-RattleDB-Session", "tx-1")],
+        "{\"sql\":\"BEGIN\"}",
+    ));
+    assert_status(&rb, 200, "session BEGIN")?;
+    let ri = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![("X-RattleDB-Session", "tx-1")],
+        "{\"sql\":\"INSERT INTO \\\"users\\\" (\\\"name\\\") VALUES (?)\",\"params\":[\"TempUser\"]}",
+    ));
+    assert_status(&ri, 200, "session INSERT")?;
+    let rdel = state.handle_request(&make_req(
+        "DELETE",
+        "/session",
+        vec![("X-RattleDB-Session", "tx-1")],
+        "",
+    ));
+    assert_status(&rdel, 200, "DELETE /session")?;
+
+    // Verify TempUser and ShouldRollback were both rolled back -> only 2 users remain (Ada, Grace)
+    let rcnt = state.handle_request(&make_req(
+        "POST",
+        "/query",
+        vec![],
+        "{\"sql\":\"SELECT COUNT(*) FROM \\\"users\\\"\",\"method\":\"get\"}",
+    ));
+    assert_status(&rcnt, 200, "count users")?;
+    let cj = parse_json(&rcnt.body)?;
+    let crows = cj.get("rows").and_then(|v| v.as_array()).ok_or("missing count rows")?;
+    if crows.len() != 1 {
+        return Err("expected 1 count row".to_string());
+    }
+    let first = crows[0].as_array().ok_or("expected row array")?;
+    if first.len() != 1 || first[0] != JsonValue::Int(2) {
+        return Err(format!("expected 2 users after rollbacks, got {}", rcnt.body));
+    }
+    Ok(())
+}
+
+pub fn run_server_tests() -> Result<usize, String> {
+    let mut passed: usize = 0;
+    test_json_and_base64()?;
+    passed += 1;
+    test_http_framing()?;
+    passed += 1;
+    test_auth_and_routing()?;
+    passed += 1;
+    test_query_batch_and_sessions()?;
+    passed += 1;
+    Ok(passed)
+}
