@@ -158,9 +158,9 @@ pub fn run_benchmarks(only_mode: Option<DurabilityMode>, json_path: Option<&str>
 
     let mut json = String::new();
     json.push_str("{
-  "engine": "RattleDB",
-  "nrows": 100000,
-  "modes": {
+  \"engine\": \"RattleDB\",
+  \"nrows\": 100000,
+  \"modes\": {
 ");
 
     let mut m_idx = 0;
@@ -635,9 +635,9 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
 
     let mut out = String::new();
     out.push_str(&format!(
-        "    "{}": {{
-      "description": "{}",
-      "results": [
+        "    \"{}\": {{
+      \"description\": \"{}\",
+      \"results\": [
 ",
         mode_name(mode),
         mode_desc(mode)
@@ -664,7 +664,7 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
 
         let comma = if i + 1 < benches.len() { "," } else { "" };
         out.push_str(&format!(
-            "        {{"name": "{}", "description": "{}", "ops": {}, "reps": {}, "rows_per_rep": {}, "median_ms": {:.6}, "best_ms": {:.6}, "worst_ms": {:.6}, "ops_per_sec": {:.3}, "us_per_op": {:.6}}}{}
+            "        {{\"name\": \"{}\", \"description\": \"{}\", \"ops\": {}, \"reps\": {}, \"rows_per_rep\": {}, \"median_ms\": {:.6}, \"best_ms\": {:.6}, \"worst_ms\": {:.6}, \"ops_per_sec\": {:.3}, \"us_per_op\": {:.6}}}{}
 ",
             b.name,
             b.desc,
