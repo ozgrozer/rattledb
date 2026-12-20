@@ -144,6 +144,8 @@ pub fn exec_select_plan(
             selection,
             order_by,
             limit,
+            offset,
+            distinct,
         } => {
             let table = table_ref(tables, *table_idx)?;
             let alive = &table.store.alive;
@@ -168,22 +170,241 @@ pub fn exec_select_plan(
                     if desc { ord.reverse() } else { ord }
                 });
             }
-            if let Some(lim) = *limit {
-                if matching_slots.len() > lim {
-                    matching_slots.truncate(lim);
-                }
-            }
             let mut rows = Vec::with_capacity(matching_slots.len());
             let mut j = 0;
             while j < matching_slots.len() {
                 rows.push(table.read_row(matching_slots[j], proj_cols));
                 j += 1;
             }
+            if *distinct {
+                rows = deduplicate_rows(rows);
+            }
+            rows = apply_offset_limit(rows, *offset, *limit);
             Ok(QueryResult::Rows {
                 columns: col_names.clone(),
                 rows,
             })
         }
+        Plan::SelectIndexEq {
+            table_idx,
+            index_idx,
+            val_expr,
+            proj_cols,
+            col_names,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let idx = table
+                .indexes
+                .get(*index_idx)
+                .ok_or_else(|| "index was dropped".to_string())?;
+            let val = eval_static_expr(val_expr, params)?;
+            let mut slots: Vec<usize> = Vec::new();
+            let found: Vec<u32> = match (&idx.key_kind, &val) {
+                (_, Value::Null) => Vec::new(),
+                (IndexKeyKind::Integer, Value::Integer(v)) => idx.lookup_int_eq(*v),
+                (IndexKeyKind::Text, Value::Text(s)) => idx.lookup_text_eq(s.as_str()),
+                (IndexKeyKind::Text, Value::Integer(v)) => idx.lookup_text_eq(&format!("{}", v)),
+                (IndexKeyKind::Text, Value::Real(v)) => idx.lookup_text_eq(&format!("{}", v)),
+                _ => Vec::new(),
+            };
+            for s in found {
+                let s = s as usize;
+                if table.store.alive[s] != 0 {
+                    slots.push(s);
+                }
+            }
+            let rows = finish_index_rows(table, slots, proj_cols, *order_by, *offset, *limit, *distinct);
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectIndexRange {
+            table_idx,
+            index_idx,
+            lo_expr,
+            hi_expr,
+            proj_cols,
+            col_names,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let idx = table
+                .indexes
+                .get(*index_idx)
+                .ok_or_else(|| "index was dropped".to_string())?;
+            let lo = match lo_expr {
+                Some((e, incl)) => Some((eval_static_expr(e, params)?, *incl)),
+                None => None,
+            };
+            let hi = match hi_expr {
+                Some((e, incl)) => Some((eval_static_expr(e, params)?, *incl)),
+                None => None,
+            };
+            let mut found: Vec<u32> = Vec::new();
+            let mut null_bound = false;
+            if let Some((Value::Null, _)) = &lo {
+                null_bound = true;
+            }
+            if let Some((Value::Null, _)) = &hi {
+                null_bound = true;
+            }
+            if !null_bound {
+                match idx.key_kind {
+                    IndexKeyKind::Integer => {
+                        let lo_i = match &lo {
+                            Some((v, incl)) => value_as_i64(v).map(|x| (x, *incl)),
+                            None => None,
+                        };
+                        let hi_i = match &hi {
+                            Some((v, incl)) => value_as_i64(v).map(|x| (x, *incl)),
+                            None => None,
+                        };
+                        let bad = (lo.is_some() && lo_i.is_none()) || (hi.is_some() && hi_i.is_none());
+                        if !bad {
+                            found = idx.lookup_int_range(lo_i, hi_i);
+                        }
+                    }
+                    IndexKeyKind::Text => {
+                        let lo_s = match &lo {
+                            Some((v, incl)) => value_as_text(v).map(|x| (x, *incl)),
+                            None => None,
+                        };
+                        let hi_s = match &hi {
+                            Some((v, incl)) => value_as_text(v).map(|x| (x, *incl)),
+                            None => None,
+                        };
+                        let lo_ref = lo_s.as_ref().map(|(x, incl)| (x.as_str(), *incl));
+                        let hi_ref = hi_s.as_ref().map(|(x, incl)| (x.as_str(), *incl));
+                        found = idx.lookup_text_range(lo_ref, hi_ref);
+                    }
+                }
+            }
+            let mut slots: Vec<usize> = Vec::new();
+            for s in found {
+                let s = s as usize;
+                if table.store.alive[s] != 0 {
+                    slots.push(s);
+                }
+            }
+            let rows = finish_index_rows(table, slots, proj_cols, *order_by, *offset, *limit, *distinct);
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectIndexOrder {
+            table_idx,
+            index_idx,
+            desc,
+            proj_cols,
+            col_names,
+            limit,
+            offset,
+            distinct,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let idx = table
+                .indexes
+                .get(*index_idx)
+                .ok_or_else(|| "index was dropped".to_string())?;
+            let col = idx.col_idx;
+            let mut slots: Vec<usize> = Vec::new();
+            // Rows whose indexed column is NULL are not in the index; SQLite orders
+            // NULLs first for ASC and last for DESC.
+            let n = table.store.alive.len();
+            let mut nulls: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                if table.store.alive[i] != 0 && table.store.is_null(col, i) {
+                    nulls.push(i);
+                }
+                i += 1;
+            }
+            if !*desc {
+                slots.extend_from_slice(&nulls);
+            }
+            for s in idx.ordered_slots(*desc) {
+                let s = s as usize;
+                if table.store.alive[s] != 0 {
+                    slots.push(s);
+                }
+            }
+            if *desc {
+                slots.extend_from_slice(&nulls);
+            }
+            let mut rows = Vec::with_capacity(slots.len());
+            for s in slots {
+                rows.push(table.read_row(s, proj_cols));
+            }
+            if *distinct {
+                rows = deduplicate_rows(rows);
+            }
+            rows = apply_offset_limit(rows, *offset, *limit);
+            Ok(QueryResult::Rows {
+                columns: col_names.clone(),
+                rows,
+            })
+        }
+        Plan::SelectJoin {
+            base_table_idx,
+            base_alias,
+            joins,
+            items,
+            selection,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } => exec_join_plan(
+            tables,
+            *base_table_idx,
+            base_alias,
+            joins,
+            items,
+            selection,
+            group_by,
+            having,
+            order_by,
+            *limit,
+            *offset,
+            *distinct,
+            params,
+        ),
+        Plan::SelectGroupBy {
+            table_idx,
+            table_alias,
+            items,
+            selection,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } => exec_group_by_single(
+            tables,
+            *table_idx,
+            table_alias,
+            items,
+            selection,
+            group_by,
+            having,
+            order_by,
+            *distinct,
+            *offset,
+            *limit,
+            params,
+        ),
         _ => Err("internal error: non-SELECT plan passed to exec_select_plan".to_string()),
     }
 }
@@ -860,7 +1081,52 @@ fn materialize_slots(
     }
     rows = apply_offset_limit(rows, offset, limit);
     Ok(QueryResult::Rows {
-        columns: col_names.clone(),
+        columns: col_names.to_vec(),
         rows,
     })
+}
+
+fn value_as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(x) => Some(*x),
+        Value::Real(x) => Some(*x as i64),
+        Value::Text(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Text(s) => Some(s.clone()),
+        Value::Integer(x) => Some(format!("{}", x)),
+        Value::Real(x) => Some(format!("{}", x)),
+        _ => None,
+    }
+}
+
+fn finish_index_rows(
+    table: &Table,
+    mut slots: Vec<usize>,
+    proj_cols: &[usize],
+    order_by: Option<(usize, bool)>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    distinct: bool,
+) -> Vec<Row> {
+    if let Some((ocol, desc)) = order_by {
+        slots.sort_by(|&a, &b| {
+            let ord = cmp_col_slots(table, ocol, a, b);
+            if desc { ord.reverse() } else { ord }
+        });
+    } else {
+        slots.sort();
+    }
+    let mut rows = Vec::with_capacity(slots.len());
+    for s in slots {
+        rows.push(table.read_row(s, proj_cols));
+    }
+    if distinct {
+        rows = deduplicate_rows(rows);
+    }
+    apply_offset_limit(rows, offset, limit)
 }
