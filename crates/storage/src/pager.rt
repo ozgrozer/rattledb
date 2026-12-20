@@ -93,7 +93,7 @@ impl Pager {
         }
         match self.pool.get_page(page_id) {
             Some(p) => Ok(p),
-            None => Err(io::Error::from_errno(io::Errno(5))),
+            None => Err(io::Error::from(io::ErrorKind::Other)),
         }
     }
 

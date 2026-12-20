@@ -219,6 +219,7 @@ impl BPlusTree {
     }
 
     fn insert_into_leaf(&mut self, leaf_idx: u32, key: i64, val: u32) -> InsertLeafRes {
+        let right_idx = self.leaves.len() as u32;
         let leaf = &mut self.leaves[leaf_idx as usize];
         let pos = lower_bound(&leaf.keys, key);
         if pos < leaf.keys.len() && leaf.keys[pos] == key {
@@ -240,7 +241,6 @@ impl BPlusTree {
 
         let sep = right.keys[0];
         let old_next = leaf.next_leaf;
-        let right_idx = self.leaves.len() as u32;
         right.next_leaf = old_next;
         leaf.next_leaf = right_idx;
         self.leaves.push(right);
