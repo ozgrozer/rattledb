@@ -13,6 +13,8 @@ use crate::meta;
 use crate::plan::{BulkIntUpdateOp, Plan, PreparedStmt, bind_statement, explain_plan};
 use crate::wal_codec;
 
+use btree::ColumnStore;
+
 pub struct Database {
     pub tables: Vec<Option<Table>>,
     pub table_names: HashMap<String, usize>,
@@ -198,9 +200,7 @@ impl Database {
                 }
                 if name.eq_ignore_ascii_case("wal_checkpoint") {
                     let _ = value;
-                    self.wal
-                        .checkpoint_truncate()
-                        .map_err(|e| format!("wal checkpoint error: {:?}", e))?;
+                    wal_codec::checkpoint_database(self)?;
                 }
                 Ok(QueryResult::Ok)
             }
@@ -214,7 +214,17 @@ impl Database {
             Plan::UpdateReturning(upd) => drizzle_exec::exec_update_returning(self, upd, params),
             Plan::DeleteReturning(del) => drizzle_exec::exec_delete_returning(self, del, params),
             Plan::SelectSqliteMaster(sel) => meta::exec_sqlite_master(self, sel, params),
-            plan if is_select_plan(plan) => exec_select_plan(&self.tables, plan, params),
+            Plan::SelectPointPk { .. }
+            | Plan::SelectRangePk { .. }
+            | Plan::SelectIntFilter { .. }
+            | Plan::SelectTopKInt { .. }
+            | Plan::SelectAggregate { .. }
+            | Plan::SelectIndexEq { .. }
+            | Plan::SelectIndexRange { .. }
+            | Plan::SelectIndexOrder { .. }
+            | Plan::SelectJoin { .. }
+            | Plan::SelectGroupBy { .. }
+            | Plan::SelectFullScan { .. } => exec_select_plan(&self.tables, &stmt.plan, params),
             Plan::UpdatePointPkInt {
                 table_idx,
                 table_name,
@@ -289,7 +299,9 @@ impl Database {
                     BulkIntUpdateOp::SubSelf(s) => s.eval(params)?,
                 };
                 let in_txn = self.in_txn;
+                let log_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
                 let mut undos: Vec<(usize, i64)> = Vec::new();
+                let mut wal_updated_slots: Vec<usize> = Vec::new();
                 let changed = {
                     let table = self.table_mut(*table_idx)?;
                     let n = table.store.alive.len();
@@ -309,6 +321,9 @@ impl Database {
                                     slice[i] = nv;
                                     if in_txn {
                                         undos.push((i, old));
+                                    }
+                                    if log_wal {
+                                        wal_updated_slots.push(i);
                                     }
                                     cnt += 1;
                                 }
@@ -341,6 +356,9 @@ impl Database {
                                 slice[idx] = nv;
                                 if in_txn {
                                     undos.push((idx, old));
+                                }
+                                if log_wal {
+                                    wal_updated_slots.push(idx);
                                 }
                                 cnt += 1;
                                 j += 1;
@@ -423,15 +441,46 @@ impl Database {
                 let changed = updates.len();
                 {
                     let table = self.table_mut(*table_idx)?;
+                    let mut old_rows: Vec<Row> = Vec::with_capacity(updates.len());
                     let mut u = 0;
+                    let mut failure: Option<String> = None;
                     while u < updates.len() {
                         let slot = updates[u].0;
+                        let old_row = table.read_full_row(slot);
+                        table.index_remove_slot(slot);
                         let mut a = 0;
                         while a < updates[u].1.len() {
                             table.write_value(updates[u].1[a].0, slot, &updates[u].1[a].1);
                             a += 1;
                         }
+                        if let Err(e) = table.index_insert_slot(slot) {
+                            let mut c = 0;
+                            while c < old_row.len() {
+                                table.write_value(c, slot, &old_row[c]);
+                                c += 1;
+                            }
+                            let _ = table.index_insert_slot(slot);
+                            failure = Some(e);
+                            break;
+                        }
+                        old_rows.push(old_row);
                         u += 1;
+                    }
+                    if let Some(e) = failure {
+                        // Undo the rows this statement already changed.
+                        let mut k = 0;
+                        while k < old_rows.len() {
+                            let slot = updates[k].0;
+                            table.index_remove_slot(slot);
+                            let mut c = 0;
+                            while c < old_rows[k].len() {
+                                table.write_value(c, slot, &old_rows[k][c]);
+                                c += 1;
+                            }
+                            let _ = table.index_insert_slot(slot);
+                            k += 1;
+                        }
+                        return Err(e);
                     }
                 }
                 if in_txn {
@@ -518,7 +567,9 @@ impl Database {
             } => {
                 let rhs = rhs_src.eval(params)?;
                 let in_txn = self.in_txn;
+                let log_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
                 let mut undos: Vec<(i64, Row)> = Vec::new();
+                let mut wal_del_pks: Vec<i64> = Vec::new();
                 let changed = {
                     let table = self.table_mut(*table_idx)?;
                     let total_live = table.store.live_count;
@@ -536,6 +587,13 @@ impl Database {
                         }
                     }
                     let cnt = dead_slots.len();
+                    if log_wal {
+                        let mut j = 0;
+                        while j < cnt {
+                            wal_del_pks.push(table.store.slot_pk[dead_slots[j] as usize]);
+                            j += 1;
+                        }
+                    }
                     if in_txn {
                         let mut j = 0;
                         while j < cnt {
@@ -642,8 +700,8 @@ impl Database {
                 }
                 if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
                     let mut d = 0;
-                    while d < to_delete.len() {
-                        let payload = wal_codec::encode_delete(table_name, to_delete[d].0);
+                    while d < dead.len() {
+                        let payload = wal_codec::encode_delete(table_name, dead[d].1);
                         self.wal
                             .append(WalRecordKind::Delete, &payload)
                             .map_err(|e| format!("wal append error: {:?}", e))?;
@@ -683,9 +741,10 @@ impl Database {
         self.tables.push(Some(table));
         self.table_names.insert(key, idx);
 
-        if self.wal.mode != DurabilityMode::Memory {
+        if !self.replaying && self.wal.mode != DurabilityMode::Memory {
+            let payload = wal_codec::encode_create_table(&c.name, &c.columns);
             self.wal
-                .append(WalRecordKind::CreateTable, c.name.as_bytes())
+                .append(WalRecordKind::CreateTable, &payload)
                 .map_err(|e| format!("wal append error: {:?}", e))?;
             if !self.in_txn {
                 self.wal
@@ -711,9 +770,10 @@ impl Database {
                 self.index_names.remove(&drop_keys[i]);
                 i += 1;
             }
-            if self.wal.mode != DurabilityMode::Memory {
+            if !self.replaying && self.wal.mode != DurabilityMode::Memory {
+                let payload = wal_codec::encode_drop_table(&d.name);
                 self.wal
-                    .append(WalRecordKind::DropTable, d.name.as_bytes())
+                    .append(WalRecordKind::DropTable, &payload)
                     .map_err(|e| format!("wal append error: {:?}", e))?;
                 if !self.in_txn {
                     self.wal
@@ -932,6 +992,85 @@ impl Database {
         self.implicit_txn = false;
         self.savepoints.clear();
         Ok(QueryResult::Ok)
+    }
+
+    // WAL replay. `replaying` is set while these run, so they never append to the WAL again.
+
+    pub(crate) fn apply_wal_create_table(&mut self, stmt: &CreateTableStmt) -> Result<(), String> {
+        self.exec_create_table(stmt).map(|_| ())
+    }
+
+    pub(crate) fn apply_wal_drop_table(&mut self, stmt: &DropTableStmt) -> Result<(), String> {
+        self.exec_drop_table(stmt).map(|_| ())
+    }
+
+    pub(crate) fn apply_wal_alter_table(&mut self, stmt: &AlterTableStmt) -> Result<(), String> {
+        self.exec_alter_table(stmt).map(|_| ())
+    }
+
+    pub(crate) fn apply_wal_create_index(&mut self, stmt: &CreateIndexStmt) -> Result<(), String> {
+        self.exec_create_index(stmt).map(|_| ())
+    }
+
+    pub(crate) fn apply_wal_drop_index(&mut self, stmt: &DropIndexStmt) -> Result<(), String> {
+        self.exec_drop_index(stmt).map(|_| ())
+    }
+
+    fn wal_write_row(&mut self, table_name: &str, pk: i64, row: &[Value]) -> Result<(), String> {
+        let tidx = self.find_table_idx(table_name)?;
+        let table = self.table_mut(tidx)?;
+        let ncols = table.schema.columns.len();
+        if row.len() != ncols {
+            return Err(format!(
+                "wal row for {} has {} values, expected {}",
+                table_name,
+                row.len(),
+                ncols
+            ));
+        }
+        let slot = match table.store.pk_index.get(pk) {
+            Some(s) => {
+                let s = s as usize;
+                if table.store.alive[s] != 0 {
+                    table.index_remove_slot(s);
+                    s
+                } else {
+                    table.store.alloc_slot(pk)? as usize
+                }
+            }
+            None => table.store.alloc_slot(pk)? as usize,
+        };
+        let mut c = 0;
+        while c < ncols {
+            table.write_value(c, slot, &row[c]);
+            c += 1;
+        }
+        if let Err(e) = table.index_insert_slot(slot) {
+            table.store.delete_by_pk(pk);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_wal_insert(&mut self, table_name: &str, pk: i64, row: &[Value]) -> Result<(), String> {
+        self.wal_write_row(table_name, pk, row)
+    }
+
+    pub(crate) fn apply_wal_update(&mut self, table_name: &str, pk: i64, row: &[Value]) -> Result<(), String> {
+        self.wal_write_row(table_name, pk, row)
+    }
+
+    pub(crate) fn apply_wal_delete(&mut self, table_name: &str, pk: i64) -> Result<(), String> {
+        let tidx = self.find_table_idx(table_name)?;
+        let table = self.table_mut(tidx)?;
+        if let Some(slot) = table.store.pk_index.get(pk) {
+            let s = slot as usize;
+            if table.store.alive[s] != 0 {
+                table.index_remove_slot(s);
+                table.store.delete_by_pk(pk);
+            }
+        }
+        Ok(())
     }
 
 }
