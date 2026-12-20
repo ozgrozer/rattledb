@@ -278,8 +278,8 @@ fn find_conflict_slot(
             if !matches!(val, Value::Null) {
                 let mut found: Vec<u32> = Vec::new();
                 match val {
-                    Value::Integer(v) => idx.lookup_int_eq(*v, &mut found),
-                    Value::Text(s) => idx.lookup_text_eq(s.as_str(), &mut found),
+                    Value::Integer(v) => found = idx.lookup_int_eq(*v),
+                    Value::Text(s) => found = idx.lookup_text_eq(s.as_str()),
                     _ => {}
                 }
                 if !found.is_empty() {

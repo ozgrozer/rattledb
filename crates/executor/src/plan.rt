@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use sql_parser::{
     AggFunc, AlterTableStmt, BinOp, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt,
     DropTableStmt, Expr, InsertStmt, JoinKind, OrderBy, SelectItem, SelectStmt, Statement,
-    UpdateStmt,
+    Assignment, UpdateStmt,
 };
 use crate::catalog::{ParamVal, QueryResult, Table, Value};
 use crate::join::{CombinedSchema, detect_equi_join};
@@ -52,7 +52,6 @@ pub struct BoundAgg {
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
 #[derive(Debug, Clone)]
 pub struct BoundJoin {
     pub kind: JoinKind,
