@@ -765,6 +765,40 @@ impl Database {
             }
             ci += 1;
         }
+        if !c.composite_pk.is_empty() {
+            let mut pk_cols = Vec::with_capacity(c.composite_pk.len());
+            let mut k = 0;
+            while k < c.composite_pk.len() {
+                let ci2 = table
+                    .schema
+                    .col_index(&c.composite_pk[k])
+                    .ok_or_else(|| format!("no such column in PRIMARY KEY: {}", c.composite_pk[k]))?;
+                pk_cols.push(ci2);
+                k += 1;
+            }
+            table.schema.composite_pk = pk_cols.clone();
+            let idx_name = format!("sqlite_autoindex_{}_{}", c.name, auto_idx_num);
+            auto_idx_num += 1;
+            table.add_composite_unique(idx_name, pk_cols)?;
+        }
+        let mut tu = 0;
+        while tu < c.table_unique.len() {
+            let ulist = &c.table_unique[tu];
+            let mut ucols = Vec::with_capacity(ulist.len());
+            let mut k = 0;
+            while k < ulist.len() {
+                let ci2 = table
+                    .schema
+                    .col_index(&ulist[k])
+                    .ok_or_else(|| format!("no such column in UNIQUE: {}", ulist[k]))?;
+                ucols.push(ci2);
+                k += 1;
+            }
+            let idx_name = format!("sqlite_autoindex_{}_{}", c.name, auto_idx_num);
+            auto_idx_num += 1;
+            table.add_composite_unique(idx_name, ucols)?;
+            tu += 1;
+        }
         let idx = self.tables.len();
         self.tables.push(Some(table));
         self.table_names.insert(key, idx);
@@ -845,13 +879,43 @@ impl Database {
             return Err(format!("index {} already exists", ci.name));
         }
         let tidx = self.find_table_idx(&ci.table)?;
-        let col_idx = self
-            .table_ref(tidx)?
-            .schema
-            .col_index(&ci.column)
-            .ok_or_else(|| format!("no such column: {}", ci.column))?;
-        let table = self.table_mut(tidx)?;
-        table.add_index(ci.name.clone(), col_idx, ci.unique)?;
+        if !ci.extra_columns.is_empty() {
+            let mut cols = Vec::with_capacity(1 + ci.extra_columns.len());
+            {
+                let table = self.table_ref(tidx)?;
+                cols.push(
+                    table
+                        .schema
+                        .col_index(&ci.column)
+                        .ok_or_else(|| format!("no such column: {}", ci.column))?,
+                );
+                let mut ec = 0;
+                while ec < ci.extra_columns.len() {
+                    cols.push(
+                        table
+                            .schema
+                            .col_index(&ci.extra_columns[ec])
+                            .ok_or_else(|| format!("no such column: {}", ci.extra_columns[ec]))?,
+                    );
+                    ec += 1;
+                }
+            }
+            if ci.unique {
+                let table = self.table_mut(tidx)?;
+                table.add_composite_unique(ci.name.clone(), cols)?;
+            } else {
+                let table = self.table_mut(tidx)?;
+                let _ = table.add_index(ci.name.clone(), cols[0], false);
+            }
+        } else {
+            let col_idx = self
+                .table_ref(tidx)?
+                .schema
+                .col_index(&ci.column)
+                .ok_or_else(|| format!("no such column: {}", ci.column))?;
+            let table = self.table_mut(tidx)?;
+            table.add_index(ci.name.clone(), col_idx, ci.unique)?;
+        }
         self.index_names.insert(key, (tidx, ci.name.clone()));
         if !self.replaying && self.wal.mode != DurabilityMode::Memory {
             let payload = wal_codec::encode_create_index(&ci.name, &ci.table, &ci.column, ci.unique);
@@ -917,10 +981,10 @@ impl Database {
             }
             match found_pk {
                 Some(v) => v,
-                None => self.table_ref(table_idx)?.store.next_auto_pk,
+                None => self.table_ref(table_idx)?.next_rowid(),
             }
         } else {
-            self.table_ref(table_idx)?.store.next_auto_pk
+            self.table_ref(table_idx)?.next_rowid()
         };
 
         let write_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;

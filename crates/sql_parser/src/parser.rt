@@ -747,6 +747,13 @@ impl Parser {
             self.expect(TokenKind::By, "BY")?;
             loop {
                 let expr = self.parse_expr()?;
+                let mut collate_nocase = false;
+                if self.eat(&TokenKind::Collate) {
+                    let cname = self.expect_ident()?;
+                    if cname.eq_ignore_ascii_case("nocase") {
+                        collate_nocase = true;
+                    }
+                }
                 let desc = if self.eat(&TokenKind::Desc) {
                     true
                 } else {
@@ -759,18 +766,21 @@ impl Parser {
                         column: c,
                         expr: None,
                         desc,
+                        collate_nocase,
                     }),
                     Expr::QualifiedColumn { table: t, column: c } => order_by.push(OrderBy {
                         table: Some(t),
                         column: c,
                         expr: None,
                         desc,
+                        collate_nocase,
                     }),
                     other => order_by.push(OrderBy {
                         table: None,
                         column: String::new(),
                         expr: Some(other),
                         desc,
+                        collate_nocase,
                     }),
                 }
                 if !self.eat(&TokenKind::Comma) {

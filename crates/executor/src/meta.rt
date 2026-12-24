@@ -59,7 +59,22 @@ fn format_create_table_sql(schema: &TableSchema) -> String {
 }
 
 pub fn exec_pragma_table_info(db: &Database, table_name: &str) -> Result<QueryResult, String> {
-    let tidx = db.find_table_idx(table_name)?;
+    let tidx = match db.find_table_idx(table_name) {
+        Ok(i) => i,
+        Err(_) => {
+            return Ok(QueryResult::Rows {
+                columns: vec![
+                    "cid".to_string(),
+                    "name".to_string(),
+                    "type".to_string(),
+                    "notnull".to_string(),
+                    "dflt_value".to_string(),
+                    "pk".to_string(),
+                ],
+                rows: Vec::new(),
+            });
+        }
+    };
     let table = db.table_ref(tidx)?;
     let mut rows: Vec<Row> = Vec::with_capacity(table.schema.columns.len());
     let mut i = 0;
@@ -75,7 +90,18 @@ pub fn exec_pragma_table_info(db: &Database, table_name: &str) -> Result<QueryRe
             Value::Text(format_data_type(&col.data_type).to_string()),
             Value::Integer(if col.not_null { 1 } else { 0 }),
             dflt,
-            Value::Integer(if col.primary_key { 1 } else { 0 }),
+            Value::Integer({
+                let mut pk_pos: i64 = if col.primary_key { 1 } else { 0 };
+                let mut cp = 0;
+                while cp < table.schema.composite_pk.len() {
+                    if table.schema.composite_pk[cp] == i {
+                        pk_pos = (cp + 1) as i64;
+                        break;
+                    }
+                    cp += 1;
+                }
+                pk_pos
+            }),
         ]);
         i += 1;
     }

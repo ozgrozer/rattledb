@@ -3,7 +3,7 @@
 use sql_parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem};
 use storage::fnv1a_64;
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
-use crate::eval::{apply_offset_limit, cmp_values, deduplicate_rows, eval_binary_value, eval_bool_expr, eval_cast_value, eval_scalar_fn, like_match, value_is_truthy};
+use crate::eval::{apply_offset_limit, cmp_values, cmp_values_collate, deduplicate_rows, eval_binary_value, eval_bool_expr, eval_cast_value, eval_scalar_fn, like_match, value_is_truthy};
 use crate::join::{CombinedSchema, eval_row_value_expr};
 use crate::plan::{BoundAgg, table_ref};
 
@@ -686,7 +686,7 @@ pub fn exec_group_by_rows(
         out_rows_with_keys.sort_by(|a, b| {
             let mut o = 0;
             while o < order_by.len() {
-                let ord = cmp_values(&a.1[o], &b.1[o]);
+                let ord = cmp_values_collate(&a.1[o], &b.1[o], order_by[o].collate_nocase);
                 let ord = if order_by[o].desc { ord.reverse() } else { ord };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;

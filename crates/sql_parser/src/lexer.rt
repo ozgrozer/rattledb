@@ -91,6 +91,7 @@ pub enum TokenKind {
     Else,
     Cast,
     Escape,
+    Collate,
 
     // Identifiers and literals
     Ident(String),
@@ -470,6 +471,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "ELSE" => TokenKind::Else,
         "CAST" => TokenKind::Cast,
         "ESCAPE" => TokenKind::Escape,
+        "COLLATE" => TokenKind::Collate,
         _ => TokenKind::Ident(word.to_string()),
     }
 }

@@ -553,7 +553,7 @@ pub fn exec_select_plan(
                 sort_keys.sort_by(|a, b| {
                     let mut o = 0;
                     while o < order_by.len() {
-                        let ord = cmp_values(&a.1[o], &b.1[o]);
+                        let ord = cmp_values_collate(&a.1[o], &b.1[o], order_by[o].collate_nocase);
                         let ord = if order_by[o].desc { ord.reverse() } else { ord };
                         if ord != std::cmp::Ordering::Equal {
                             return ord;
@@ -1889,6 +1889,15 @@ fn value_type_rank(v: &Value) -> u8 {
         Value::Text(_) => 2,
         Value::Blob(_) => 3,
     }
+}
+
+pub fn cmp_values_collate(a: &Value, b: &Value, nocase: bool) -> std::cmp::Ordering {
+    if nocase {
+        if let (Value::Text(sa), Value::Text(sb)) = (a, b) {
+            return sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase());
+        }
+    }
+    cmp_values(a, b)
 }
 
 pub fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {

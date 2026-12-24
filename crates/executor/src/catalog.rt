@@ -110,6 +110,7 @@ pub struct TableSchema {
     pub name: String,
     pub columns: Vec<ColumnDef>,
     pub pk_col: Option<usize>,
+    pub composite_pk: Vec<usize>,
 }
 
 impl TableSchema {
@@ -130,6 +131,7 @@ impl TableSchema {
             name,
             columns,
             pk_col,
+            composite_pk: Vec::new(),
         }
     }
 
@@ -167,6 +169,7 @@ pub struct Table {
     pub schema: TableSchema,
     pub store: TableStore,
     pub indexes: Vec<SecondaryIndex>,
+    pub composite_uniques: Vec<(String, Vec<usize>)>,
 }
 
 impl Table {
@@ -177,7 +180,81 @@ impl Table {
             schema,
             store,
             indexes: Vec::new(),
+            composite_uniques: Vec::new(),
         }
+    }
+
+    pub fn has_autoincrement(&self) -> bool {
+        let mut i = 0;
+        while i < self.schema.columns.len() {
+            if self.schema.columns[i].autoincrement {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn next_rowid(&self) -> i64 {
+        if self.has_autoincrement() {
+            self.store.next_auto_pk
+        } else {
+            let mut max_pk: i64 = 0;
+            let n = self.store.alive.len();
+            let mut s = 0;
+            while s < n {
+                if self.store.alive[s] != 0 && self.store.slot_pk[s] > max_pk {
+                    max_pk = self.store.slot_pk[s];
+                }
+                s += 1;
+            }
+            max_pk + 1
+        }
+    }
+
+    pub fn check_composite_unique_for_slot(&self, slot: usize, idx_name: &str, cols: &[usize]) -> Result<(), String> {
+        // SQLite treats NULL in any column of a UNIQUE constraint as distinct
+        let mut k = 0;
+        while k < cols.len() {
+            if self.store.is_null(cols[k], slot) {
+                return Ok(());
+            }
+            k += 1;
+        }
+        let n = self.store.alive.len();
+        let mut s = 0;
+        while s < n {
+            if s != slot && self.store.alive[s] != 0 {
+                let mut all_eq = true;
+                let mut c = 0;
+                while c < cols.len() {
+                    let ci = cols[c];
+                    if self.store.is_null(ci, s) || self.read_value(ci, s) != self.read_value(ci, slot) {
+                        all_eq = false;
+                        break;
+                    }
+                    c += 1;
+                }
+                if all_eq {
+                    return Err(format!("UNIQUE constraint failed: {}", idx_name));
+                }
+            }
+            s += 1;
+        }
+        Ok(())
+    }
+
+    pub fn add_composite_unique(&mut self, name: String, cols: Vec<usize>) -> Result<(), String> {
+        let n = self.store.alive.len();
+        let mut s = 0;
+        while s < n {
+            if self.store.alive[s] != 0 {
+                self.check_composite_unique_for_slot(s, &name, &cols)?;
+            }
+            s += 1;
+        }
+        self.composite_uniques.push((name, cols));
+        Ok(())
     }
 
     pub fn find_index_on_col(&self, col_idx: usize) -> Option<(usize, &SecondaryIndex)> {
@@ -230,10 +307,24 @@ impl Table {
             }
             i += 1;
         }
+        let mut j = 0;
+        while j < self.composite_uniques.len() {
+            if self.composite_uniques[j].0.to_ascii_lowercase() == key {
+                self.composite_uniques.remove(j);
+                return true;
+            }
+            j += 1;
+        }
         false
     }
 
     pub fn index_insert_slot(&mut self, slot: usize) -> Result<(), String> {
+        let mut cu = 0;
+        while cu < self.composite_uniques.len() {
+            let (ref uname, ref ucols) = self.composite_uniques[cu];
+            self.check_composite_unique_for_slot(slot, uname, ucols)?;
+            cu += 1;
+        }
         let num = self.indexes.len();
         if num == 0 {
             return Ok(());

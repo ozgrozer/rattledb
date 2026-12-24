@@ -173,6 +173,7 @@ pub struct OrderBy {
     pub column: String,
     pub expr: Option<Expr>,
     pub desc: bool,
+    pub collate_nocase: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
