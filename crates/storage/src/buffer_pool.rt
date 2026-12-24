@@ -22,7 +22,7 @@ impl BufferPool {
     pub fn new(capacity: usize) -> BufferPool {
         let cap = if capacity < 16 { 16 } else { capacity };
         BufferPool {
-            frames: Vec::with_capacity(cap.min(4096)),
+            frames: Vec::new(),
             page_to_frame: HashMap::new(),
             capacity: cap,
             tick: 0,

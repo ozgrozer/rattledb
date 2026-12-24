@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use sql_parser::{ColumnDef, DataType, DefaultExpr, SelectStmt, Statement};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
-use crate::engine::Database;
+use crate::engine::{Database, UNDO_TAG_DEL_SLOT, UNDO_TAG_DEL_SLOT2, UNDO_TAG_EXT, UNDO_TAG_UPD_I32};
 use crate::eval::exec_select_plan;
 use crate::plan::{Plan, bind_statement};
 
@@ -364,10 +364,10 @@ pub fn exec_savepoint(db: &mut Database, name: &str) -> Result<QueryResult, Stri
     if !db.in_txn {
         db.in_txn = true;
         db.implicit_txn = true;
-        db.undo_log.clear();
+        db.clear_undo_log();
     }
     let key = name.to_ascii_lowercase();
-    let undo_pos = db.undo_log.len();
+    let undo_pos = db.undo_len;
     db.savepoints.push((key, undo_pos));
     Ok(QueryResult::Ok)
 }
@@ -388,7 +388,7 @@ pub fn exec_release_savepoint(db: &mut Database, name: &str) -> Result<QueryResu
     if db.savepoints.is_empty() && db.implicit_txn {
         db.in_txn = false;
         db.implicit_txn = false;
-        db.undo_log.clear();
+        db.commit_undo_log();
         db.wal
             .commit()
             .map_err(|e| format!("wal commit error: {:?}", e))?;
@@ -418,47 +418,108 @@ pub fn exec_rollback_to_savepoint(db: &mut Database, name: &str) -> Result<Query
 
 pub fn rollback_undo_to(db: &mut Database, target_len: usize) {
     let mut touched: Vec<usize> = Vec::new();
-    while db.undo_log.len() > target_len {
-        let entry = match db.undo_log.pop() {
-            Some(e) => e,
+    while db.undo_len > target_len {
+        let word = match db.pop_undo_u64() {
+            Some(w) => w,
             None => break,
         };
+        let tag = word & 7;
+        if tag == UNDO_TAG_UPD_I32 {
+            let lo = word & 0xFFFF_FFFF;
+            let idx = (lo >> 28) as usize;
+            let col = ((lo >> 23) & 31) as usize;
+            let slot = ((lo >> 3) & ((1 << 20) - 1)) as usize;
+            let old_val = ((word >> 32) as u32) as i32 as i64;
+            if let Ok(table) = db.table_mut(idx) {
+                table.store.columns[col].set_int(slot, old_val);
+            }
+            if !touched.contains(&idx) {
+                touched.push(idx);
+            }
+            continue;
+        }
+        if tag == UNDO_TAG_DEL_SLOT {
+            let idx = (word >> 32) as usize;
+            let slot = ((word & 0xFFFF_FFFF) >> 3) as u32;
+            if let Ok(table) = db.table_mut(idx) {
+                let pk = table.store.get_pk(slot as usize);
+                table.store.restore_deferred_slot(slot, pk);
+            }
+            if !touched.contains(&idx) {
+                touched.push(idx);
+            }
+            continue;
+        }
+        if tag == UNDO_TAG_DEL_SLOT2 {
+            let idx = ((word >> 59) & 15) as usize;
+            let slot1 = ((word >> 3) & 0x0FFF_FFFF) as u32;
+            let slot2 = ((word >> 31) & 0x0FFF_FFFF) as u32;
+            if let Ok(table) = db.table_mut(idx) {
+                let pk2 = table.store.get_pk(slot2 as usize);
+                table.store.restore_deferred_slot(slot2, pk2);
+                let pk1 = table.store.get_pk(slot1 as usize);
+                table.store.restore_deferred_slot(slot1, pk1);
+            }
+            if !touched.contains(&idx) {
+                touched.push(idx);
+            }
+            continue;
+        }
+        if tag != UNDO_TAG_EXT {
+            continue;
+        }
+        let eidx = (word >> 3) as usize;
+        let entry = db.undo_ext[eidx];
         match entry {
-            UndoEntry::Insert { table_name, pk } => {
-                if let Ok(idx) = db.find_table_idx(&table_name) {
-                    if let Ok(table) = db.table_mut(idx) {
-                        let _ = table.store.delete_by_pk(pk);
+            UndoEntry::Insert { table_idx, pk } => {
+                let idx = table_idx as usize;
+                if let Ok(table) = db.table_mut(idx) {
+                    let _ = table.store.delete_by_pk(pk);
+                }
+                if !touched.contains(&idx) {
+                    touched.push(idx);
+                }
+            }
+            UndoEntry::InsertRange { table_idx, first_pk, count } => {
+                let idx = table_idx as usize;
+                if let Ok(table) = db.table_mut(idx) {
+                    let mut k = count;
+                    while k > 0 {
+                        k -= 1;
+                        let _ = table.store.delete_by_pk(first_pk + (k as i64));
                     }
-                    if !touched.contains(&idx) {
-                        touched.push(idx);
-                    }
+                }
+                if !touched.contains(&idx) {
+                    touched.push(idx);
                 }
             }
             UndoEntry::UpdateInt {
-                table_name,
+                table_idx,
                 slot,
                 col,
                 old_val,
             } => {
-                if let Ok(idx) = db.find_table_idx(&table_name) {
-                    if let Ok(table) = db.table_mut(idx) {
-                        table.store.columns[col].set_int(slot, old_val);
-                    }
-                    if !touched.contains(&idx) {
-                        touched.push(idx);
-                    }
+                let idx = table_idx as usize;
+                if let Ok(table) = db.table_mut(idx) {
+                    table.store.columns[col as usize].set_int(slot as usize, old_val);
+                }
+                if !touched.contains(&idx) {
+                    touched.push(idx);
                 }
             }
             UndoEntry::UpdateRow {
-                table_name,
+                table_idx,
                 slot,
-                old_row,
+                row_idx,
             } => {
-                if let Ok(idx) = db.find_table_idx(&table_name) {
+                let idx = table_idx as usize;
+                let ridx = row_idx as usize;
+                if ridx < db.undo_rows.len() {
+                    let old_row = db.undo_rows[ridx].clone();
                     if let Ok(table) = db.table_mut(idx) {
                         let mut c = 0;
                         while c < old_row.len() {
-                            table.write_value(c, slot, &old_row[c]);
+                            table.write_value(c, slot as usize, &old_row[c]);
                             c += 1;
                         }
                     }
@@ -467,12 +528,28 @@ pub fn rollback_undo_to(db: &mut Database, target_len: usize) {
                     }
                 }
             }
-            UndoEntry::Delete {
-                table_name,
+            UndoEntry::DeleteSlot {
+                table_idx,
+                slot,
                 pk,
-                old_row,
             } => {
-                if let Ok(idx) = db.find_table_idx(&table_name) {
+                let idx = table_idx as usize;
+                if let Ok(table) = db.table_mut(idx) {
+                    table.store.restore_deferred_slot(slot, pk);
+                }
+                if !touched.contains(&idx) {
+                    touched.push(idx);
+                }
+            }
+            UndoEntry::DeleteRow {
+                table_idx,
+                pk,
+                row_idx,
+            } => {
+                let idx = table_idx as usize;
+                let ridx = row_idx as usize;
+                if ridx < db.undo_rows.len() {
+                    let old_row = db.undo_rows[ridx].clone();
                     if let Ok(table) = db.table_mut(idx) {
                         if let Ok(slot) = table.store.alloc_slot(pk) {
                             let s = slot as usize;
@@ -489,6 +566,9 @@ pub fn rollback_undo_to(db: &mut Database, target_len: usize) {
                 }
             }
         }
+    }
+    if target_len == 0 {
+        db.clear_undo_log();
     }
     let mut i = 0;
     while i < touched.len() {

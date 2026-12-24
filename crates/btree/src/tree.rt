@@ -1,10 +1,13 @@
 // Cache-friendly arena-allocated B+tree mapping i64 primary keys to u32 row slots.
 //
-// Design choices for speed:
+// Design choices for speed & memory efficiency:
 // - Fanout 64: 100,000 keys fit in 3 levels (~2-3 cache lines per lookup).
-// - Contiguous leaf/internal arenas (u32 indices instead of Box pointers).
+// - Lazy allocation: empty tables allocate 0 heap bytes.
+// - Inline delta-u16 leaf keys AND delta-u16 leaf vals (falls back to Vec only if span > 65535):
+//   ~4.9 bytes/entry total with zero per-leaf heap allocations.
+// - Rightmost-leaf 100%-fill append split: monotonic inserts pack leaves 64/64
+//   instead of 32/64, halving leaf count and doubling cache density.
 // - Linked leaf chain (next_leaf) for zero-overhead range scans.
-// - Rightmost-leaf O(1) append fast path for monotonically increasing inserts.
 
 pub const NODE_CAP: usize = 64;
 const SPLIT_AT: usize = 32;
@@ -12,25 +15,305 @@ pub const NONE_NODE: u32 = u32::MAX;
 
 #[derive(Debug, Clone)]
 struct LeafNode {
-    keys: Vec<i64>,
-    vals: Vec<u32>,
+    base: i64,
+    deltas: [u16; NODE_CAP],
+    val_deltas: [u16; NODE_CAP],
+    wide_keys: Vec<i64>,
+    wide_vals: Vec<u32>,
+    val_base: u32,
     next_leaf: u32,
+    len: u16,
+    is_wide: bool,
+    vals_wide: bool,
 }
 
 impl LeafNode {
     fn new() -> LeafNode {
         LeafNode {
-            keys: Vec::with_capacity(NODE_CAP + 1),
-            vals: Vec::with_capacity(NODE_CAP + 1),
+            base: 0,
+            deltas: [0u16; NODE_CAP],
+            val_deltas: [0u16; NODE_CAP],
+            wide_keys: Vec::new(),
+            wide_vals: Vec::new(),
+            val_base: 0,
             next_leaf: NONE_NODE,
+            len: 0,
+            is_wide: false,
+            vals_wide: false,
         }
+    }
+
+    #[inline]
+    fn key_at(&self, i: usize) -> i64 {
+        if self.is_wide {
+            self.wide_keys[i]
+        } else {
+            self.base.wrapping_add(self.deltas[i] as i64)
+        }
+    }
+
+    #[inline]
+    fn val_at(&self, i: usize) -> u32 {
+        if self.vals_wide {
+            self.wide_vals[i]
+        } else {
+            self.val_base.wrapping_add(self.val_deltas[i] as u32)
+        }
+    }
+
+    fn promote_vals_wide(&mut self) {
+        if self.vals_wide {
+            return;
+        }
+        let n = self.len as usize;
+        let mut wv = Vec::with_capacity(n + 1);
+        let mut i = 0;
+        while i < n {
+            wv.push(self.val_base.wrapping_add(self.val_deltas[i] as u32));
+            i += 1;
+        }
+        self.wide_vals = wv;
+        self.vals_wide = true;
+    }
+
+    fn set_val_at(&mut self, i: usize, val: u32) {
+        if self.vals_wide {
+            self.wide_vals[i] = val;
+            return;
+        }
+        if val >= self.val_base && (val - self.val_base) <= 65535 {
+            self.val_deltas[i] = (val - self.val_base) as u16;
+            return;
+        }
+        self.promote_vals_wide();
+        self.wide_vals[i] = val;
+    }
+
+    fn insert_val_at(&mut self, pos: usize, val: u32) {
+        let n = self.len as usize;
+        if n == 0 {
+            self.val_base = val;
+            self.val_deltas[0] = 0;
+            self.vals_wide = false;
+            return;
+        }
+        if !self.vals_wide {
+            if val >= self.val_base && (val - self.val_base) <= 65535 {
+                let mut i = n;
+                while i > pos {
+                    self.val_deltas[i] = self.val_deltas[i - 1];
+                    i -= 1;
+                }
+                self.val_deltas[pos] = (val - self.val_base) as u16;
+                return;
+            }
+            self.promote_vals_wide();
+        }
+        self.wide_vals.insert(pos, val);
+    }
+
+    #[inline]
+    fn lower_bound(&self, target: i64) -> usize {
+        let n = self.len as usize;
+        if n == 0 {
+            return 0;
+        }
+        if !self.is_wide {
+            if target <= self.base {
+                return 0;
+            }
+            let diff = (target as u64).wrapping_sub(self.base as u64);
+            if diff > 65535 {
+                return n;
+            }
+            let td = diff as u16;
+            let mut lo: usize = 0;
+            let mut hi: usize = n;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if self.deltas[mid] < td {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        lower_bound_i64(&self.wide_keys[0..n], target)
+    }
+
+    fn promote_to_wide(&mut self) {
+        if self.is_wide {
+            return;
+        }
+        let n = self.len as usize;
+        let mut wk = Vec::with_capacity(n + 1);
+        let mut i = 0;
+        while i < n {
+            wk.push(self.base.wrapping_add(self.deltas[i] as i64));
+            i += 1;
+        }
+        self.wide_keys = wk;
+        self.is_wide = true;
+    }
+
+    fn pack_from_slice(&mut self, keys: &[i64], vals: &[u32]) {
+        let n = keys.len();
+        self.len = n as u16;
+        if n == 0 {
+            self.base = 0;
+            self.is_wide = false;
+            self.wide_keys.clear();
+            self.val_base = 0;
+            self.vals_wide = false;
+            self.wide_vals.clear();
+            return;
+        }
+        let base = keys[0];
+        let span = (keys[n - 1] as u64).wrapping_sub(base as u64);
+        if span <= 65535 {
+            self.base = base;
+            self.is_wide = false;
+            self.wide_keys.clear();
+            let mut j = 0;
+            while j < n {
+                self.deltas[j] = ((keys[j] as u64).wrapping_sub(base as u64)) as u16;
+                j += 1;
+            }
+        } else {
+            self.is_wide = true;
+            self.wide_keys.clear();
+            self.wide_keys.extend_from_slice(keys);
+        }
+
+        let mut vmin = vals[0];
+        let mut vmax = vals[0];
+        let mut i = 1;
+        while i < n {
+            if vals[i] < vmin { vmin = vals[i]; }
+            if vals[i] > vmax { vmax = vals[i]; }
+            i += 1;
+        }
+        if vmax - vmin <= 65535 {
+            self.val_base = vmin;
+            self.vals_wide = false;
+            self.wide_vals.clear();
+            let mut j = 0;
+            while j < n {
+                self.val_deltas[j] = (vals[j] - vmin) as u16;
+                j += 1;
+            }
+        } else {
+            self.vals_wide = true;
+            self.wide_vals.clear();
+            self.wide_vals.extend_from_slice(vals);
+        }
+    }
+
+    #[inline]
+    fn push_back(&mut self, key: i64, val: u32) {
+        let n = self.len as usize;
+        self.insert_val_at(n, val);
+        if n == 0 {
+            self.base = key;
+            self.deltas[0] = 0;
+            self.len = 1;
+            self.is_wide = false;
+            return;
+        }
+        if !self.is_wide {
+            if key >= self.base {
+                let diff = (key as u64).wrapping_sub(self.base as u64);
+                if diff <= 65535 {
+                    self.deltas[n] = diff as u16;
+                    self.len = (n + 1) as u16;
+                    return;
+                }
+            }
+            self.promote_to_wide();
+        }
+        self.wide_keys.push(key);
+        self.len = (n + 1) as u16;
+    }
+
+    fn insert_at(&mut self, pos: usize, key: i64, val: u32) {
+        let n = self.len as usize;
+        if n == 0 {
+            self.push_back(key, val);
+            return;
+        }
+        self.insert_val_at(pos, val);
+        if !self.is_wide {
+            if key < self.base {
+                let last_key = self.base.wrapping_add(self.deltas[n - 1] as i64);
+                let span = (last_key as u64).wrapping_sub(key as u64);
+                if span <= 65535 {
+                    let shift = ((self.base as u64).wrapping_sub(key as u64)) as u16;
+                    let mut i = n;
+                    while i > pos {
+                        self.deltas[i] = self.deltas[i - 1] + shift;
+                        i -= 1;
+                    }
+                    let mut j = 0;
+                    while j < pos {
+                        self.deltas[j] += shift;
+                        j += 1;
+                    }
+                    self.base = key;
+                    self.deltas[pos] = 0;
+                    self.len = (n + 1) as u16;
+                    return;
+                }
+                self.promote_to_wide();
+            } else {
+                let diff = (key as u64).wrapping_sub(self.base as u64);
+                if diff <= 65535 {
+                    let mut i = n;
+                    while i > pos {
+                        self.deltas[i] = self.deltas[i - 1];
+                        i -= 1;
+                    }
+                    self.deltas[pos] = diff as u16;
+                    self.len = (n + 1) as u16;
+                    return;
+                }
+                self.promote_to_wide();
+            }
+        }
+        self.wide_keys.insert(pos, key);
+        self.len = (n + 1) as u16;
+    }
+
+    fn remove_at(&mut self, pos: usize) -> u32 {
+        let n = self.len as usize;
+        let old = self.val_at(pos);
+        if self.vals_wide {
+            self.wide_vals.remove(pos);
+        } else {
+            let mut i = pos;
+            while i + 1 < n {
+                self.val_deltas[i] = self.val_deltas[i + 1];
+                i += 1;
+            }
+        }
+        if self.is_wide {
+            self.wide_keys.remove(pos);
+        } else {
+            let mut j = pos;
+            while j + 1 < n {
+                self.deltas[j] = self.deltas[j + 1];
+                j += 1;
+            }
+        }
+        self.len = (n - 1) as u16;
+        old
     }
 }
 
 #[derive(Debug, Clone)]
 struct InternalNode {
-    keys: Vec<i64>,     // separator keys: children[i] has keys < keys[i], children[i+1] >= keys[i]
-    children: Vec<u32>, // indices into leaves (if child_is_leaf) or internals
+    keys: Vec<i64>,
+    children: Vec<u32>,
     child_is_leaf: bool,
 }
 
@@ -58,15 +341,13 @@ pub struct BPlusTree {
 
 impl BPlusTree {
     pub fn new() -> BPlusTree {
-        let mut leaves = Vec::with_capacity(64);
-        leaves.push(LeafNode::new());
         BPlusTree {
-            leaves,
+            leaves: Vec::new(),
             internals: Vec::new(),
-            root: 0,
+            root: NONE_NODE,
             root_is_leaf: true,
             len: 0,
-            rightmost_leaf: 0,
+            rightmost_leaf: NONE_NODE,
             max_key: 0,
             has_max: false,
         }
@@ -81,13 +362,12 @@ impl BPlusTree {
     }
 
     pub fn clear(&mut self) {
-        self.leaves.clear();
-        self.internals.clear();
-        self.leaves.push(LeafNode::new());
-        self.root = 0;
+        self.leaves = Vec::new();
+        self.internals = Vec::new();
+        self.root = NONE_NODE;
         self.root_is_leaf = true;
         self.len = 0;
-        self.rightmost_leaf = 0;
+        self.rightmost_leaf = NONE_NODE;
         self.max_key = 0;
         self.has_max = false;
     }
@@ -99,7 +379,7 @@ impl BPlusTree {
         let mut node_idx = self.root;
         loop {
             let node = &self.internals[node_idx as usize];
-            let pos = upper_bound(&node.keys, key);
+            let pos = upper_bound_i64(&node.keys, key);
             let child = node.children[pos];
             if node.child_is_leaf {
                 return child;
@@ -109,24 +389,37 @@ impl BPlusTree {
     }
 
     pub fn get(&self, key: i64) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
         let leaf_idx = self.find_leaf(key);
         let leaf = &self.leaves[leaf_idx as usize];
-        let pos = lower_bound(&leaf.keys, key);
-        if pos < leaf.keys.len() && leaf.keys[pos] == key {
-            Some(leaf.vals[pos])
+        let pos = leaf.lower_bound(key);
+        if pos < (leaf.len as usize) && leaf.key_at(pos) == key {
+            Some(leaf.val_at(pos))
         } else {
             None
         }
     }
 
-    /// Inserts (key, val). Returns Some(old_val) if key already existed (updating in place).
     pub fn insert(&mut self, key: i64, val: u32) -> Option<u32> {
-        // Fast path: monotonic append to rightmost leaf when room remains
+        if self.root == NONE_NODE {
+            let mut leaf = LeafNode::new();
+            leaf.push_back(key, val);
+            self.leaves.push(leaf);
+            self.root = 0;
+            self.root_is_leaf = true;
+            self.rightmost_leaf = 0;
+            self.max_key = key;
+            self.has_max = true;
+            self.len = 1;
+            return None;
+        }
+
         if self.has_max && key > self.max_key {
             let ridx = self.rightmost_leaf as usize;
-            if self.leaves[ridx].keys.len() < NODE_CAP {
-                self.leaves[ridx].keys.push(key);
-                self.leaves[ridx].vals.push(val);
+            if (self.leaves[ridx].len as usize) < NODE_CAP {
+                self.leaves[ridx].push_back(key, val);
                 self.max_key = key;
                 self.len += 1;
                 return None;
@@ -160,13 +453,12 @@ impl BPlusTree {
             }
         }
 
-        // Descend recording path of internal nodes
         let mut path: Vec<u32> = Vec::with_capacity(8);
         let mut node_idx = self.root;
         let leaf_idx = loop {
             path.push(node_idx);
             let node = &self.internals[node_idx as usize];
-            let pos = upper_bound(&node.keys, key);
+            let pos = upper_bound_i64(&node.keys, key);
             let child = node.children[pos];
             if node.child_is_leaf {
                 break child;
@@ -192,7 +484,6 @@ impl BPlusTree {
         self.update_max(key);
         self.len += 1;
 
-        // Propagate splits up the internal path
         while let Some((sep, right_child)) = promoted {
             if let Some(parent_idx) = path.pop() {
                 promoted = self.insert_into_internal(parent_idx, sep, right_child);
@@ -220,26 +511,52 @@ impl BPlusTree {
 
     fn insert_into_leaf(&mut self, leaf_idx: u32, key: i64, val: u32) -> InsertLeafRes {
         let right_idx = self.leaves.len() as u32;
+        let is_rightmost = leaf_idx == self.rightmost_leaf;
         let leaf = &mut self.leaves[leaf_idx as usize];
-        let pos = lower_bound(&leaf.keys, key);
-        if pos < leaf.keys.len() && leaf.keys[pos] == key {
-            let old = leaf.vals[pos];
-            leaf.vals[pos] = val;
+        let n = leaf.len as usize;
+        let pos = leaf.lower_bound(key);
+        if pos < n && leaf.key_at(pos) == key {
+            let old = leaf.val_at(pos);
+            leaf.set_val_at(pos, val);
             return InsertLeafRes::Updated(old);
         }
-        leaf.keys.insert(pos, key);
-        leaf.vals.insert(pos, val);
-        if leaf.keys.len() <= NODE_CAP {
+        if n < NODE_CAP {
+            leaf.insert_at(pos, key, val);
             return InsertLeafRes::Inserted;
         }
 
-        let mut right = LeafNode::new();
-        right.keys.extend_from_slice(&leaf.keys[SPLIT_AT..]);
-        right.vals.extend_from_slice(&leaf.vals[SPLIT_AT..]);
-        leaf.keys.truncate(SPLIT_AT);
-        leaf.vals.truncate(SPLIT_AT);
+        if is_rightmost && pos == n {
+            let mut right = LeafNode::new();
+            right.push_back(key, val);
+            let old_next = leaf.next_leaf;
+            right.next_leaf = old_next;
+            leaf.next_leaf = right_idx;
+            self.leaves.push(right);
+            return InsertLeafRes::Split(key, right_idx);
+        }
 
-        let sep = right.keys[0];
+        let mut all_keys = [0i64; NODE_CAP + 1];
+        let mut all_vals = [0u32; NODE_CAP + 1];
+        let mut i = 0;
+        while i < pos {
+            all_keys[i] = leaf.key_at(i);
+            all_vals[i] = leaf.val_at(i);
+            i += 1;
+        }
+        all_keys[pos] = key;
+        all_vals[pos] = val;
+        let mut j = pos;
+        while j < n {
+            all_keys[j + 1] = leaf.key_at(j);
+            all_vals[j + 1] = leaf.val_at(j);
+            j += 1;
+        }
+
+        leaf.pack_from_slice(&all_keys[0..SPLIT_AT], &all_vals[0..SPLIT_AT]);
+        let mut right = LeafNode::new();
+        right.pack_from_slice(&all_keys[SPLIT_AT..n + 1], &all_vals[SPLIT_AT..n + 1]);
+
+        let sep = all_keys[SPLIT_AT];
         let old_next = leaf.next_leaf;
         right.next_leaf = old_next;
         leaf.next_leaf = right_idx;
@@ -255,7 +572,7 @@ impl BPlusTree {
         right_child: u32,
     ) -> Option<(i64, u32)> {
         let node = &mut self.internals[node_idx as usize];
-        let pos = upper_bound(&node.keys, sep);
+        let pos = upper_bound_i64(&node.keys, sep);
         node.keys.insert(pos, sep);
         node.children.insert(pos + 1, right_child);
         if node.keys.len() <= NODE_CAP {
@@ -278,12 +595,14 @@ impl BPlusTree {
     }
 
     pub fn remove(&mut self, key: i64) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
         let leaf_idx = self.find_leaf(key);
         let leaf = &mut self.leaves[leaf_idx as usize];
-        let pos = lower_bound(&leaf.keys, key);
-        if pos < leaf.keys.len() && leaf.keys[pos] == key {
-            leaf.keys.remove(pos);
-            let old = leaf.vals.remove(pos);
+        let pos = leaf.lower_bound(key);
+        if pos < (leaf.len as usize) && leaf.key_at(pos) == key {
+            let old = leaf.remove_at(pos);
             self.len -= 1;
             if self.len == 0 {
                 self.has_max = false;
@@ -294,7 +613,6 @@ impl BPlusTree {
         }
     }
 
-    /// Collects all row slots with lo <= key <= hi in ascending key order.
     pub fn range_slots(&self, lo: i64, hi: i64, out: &mut Vec<u32>) {
         if lo > hi || self.len == 0 {
             return;
@@ -303,26 +621,25 @@ impl BPlusTree {
         let mut first = true;
         while leaf_idx != NONE_NODE {
             let leaf = &self.leaves[leaf_idx as usize];
+            let n = leaf.len as usize;
             let mut i = if first {
                 first = false;
-                lower_bound(&leaf.keys, lo)
+                leaf.lower_bound(lo)
             } else {
                 0
             };
-            let n = leaf.keys.len();
             while i < n {
-                let k = leaf.keys[i];
+                let k = leaf.key_at(i);
                 if k > hi {
                     return;
                 }
-                out.push(leaf.vals[i]);
+                out.push(leaf.val_at(i));
                 i += 1;
             }
             leaf_idx = leaf.next_leaf;
         }
     }
 
-    /// Calls f(key, slot) for every entry with lo <= key <= hi in ascending key order.
     pub fn range_each<F: FnMut(i64, u32)>(&self, lo: i64, hi: i64, mut f: F) {
         if lo > hi || self.len == 0 {
             return;
@@ -331,26 +648,25 @@ impl BPlusTree {
         let mut first = true;
         while leaf_idx != NONE_NODE {
             let leaf = &self.leaves[leaf_idx as usize];
+            let n = leaf.len as usize;
             let mut i = if first {
                 first = false;
-                lower_bound(&leaf.keys, lo)
+                leaf.lower_bound(lo)
             } else {
                 0
             };
-            let n = leaf.keys.len();
             while i < n {
-                let k = leaf.keys[i];
+                let k = leaf.key_at(i);
                 if k > hi {
                     return;
                 }
-                f(k, leaf.vals[i]);
+                f(k, leaf.val_at(i));
                 i += 1;
             }
             leaf_idx = leaf.next_leaf;
         }
     }
 
-    /// Fast O(N) rebuild from sorted (key, slot) pairs (used after massive bulk deletes).
     pub fn rebuild_from_sorted(&mut self, pairs: &[(i64, u32)]) {
         self.clear();
         let mut i = 0;
@@ -368,7 +684,7 @@ enum InsertLeafRes {
     Split(i64, u32),
 }
 
-fn lower_bound(keys: &[i64], target: i64) -> usize {
+fn lower_bound_i64(keys: &[i64], target: i64) -> usize {
     let mut lo: usize = 0;
     let mut hi: usize = keys.len();
     while lo < hi {
@@ -382,7 +698,7 @@ fn lower_bound(keys: &[i64], target: i64) -> usize {
     lo
 }
 
-fn upper_bound(keys: &[i64], target: i64) -> usize {
+fn upper_bound_i64(keys: &[i64], target: i64) -> usize {
     let mut lo: usize = 0;
     let mut hi: usize = keys.len();
     while lo < hi {

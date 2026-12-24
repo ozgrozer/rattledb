@@ -203,8 +203,11 @@ impl Table {
             let n = self.store.alive.len();
             let mut s = 0;
             while s < n {
-                if self.store.alive[s] != 0 && self.store.slot_pk[s] > max_pk {
-                    max_pk = self.store.slot_pk[s];
+                if self.store.alive[s] != 0 {
+                    let pk = self.store.get_pk(s);
+                    if pk > max_pk {
+                        max_pk = pk;
+                    }
                 }
                 s += 1;
             }
@@ -282,12 +285,12 @@ impl Table {
                 match key_kind {
                     IndexKeyKind::Integer => {
                         if let Some(sl) = self.store.int_slice(col_idx) {
-                            idx.insert_int(sl[s], s as u32)?;
+                            idx.insert_int(sl.get(s), s as u32)?;
                         }
                     }
                     IndexKeyKind::Text => {
-                        let txt = self.store.columns[col_idx].get_text(s);
-                        idx.insert_text(txt, s as u32)?;
+                        let txt = self.store.columns[col_idx].get_text_string(s);
+                        idx.insert_text(&txt, s as u32)?;
                     }
                 }
             }
@@ -335,11 +338,11 @@ impl Table {
             if !self.store.is_null(col_idx, slot) {
                 let res = match self.indexes[i].key_kind {
                     IndexKeyKind::Integer => {
-                        let v = self.store.int_slice(col_idx).map(|s| s[slot]).unwrap_or(0);
+                        let v = self.store.int_slice(col_idx).map(|s| s.get(slot)).unwrap_or(0);
                         self.indexes[i].insert_int(v, slot as u32)
                     }
                     IndexKeyKind::Text => {
-                        let txt = self.store.columns[col_idx].get_text(slot).to_string();
+                        let txt = self.store.columns[col_idx].get_text_string(slot);
                         self.indexes[i].insert_text(&txt, slot as u32)
                     }
                 };
@@ -351,11 +354,11 @@ impl Table {
                         if !self.store.is_null(c2, slot) {
                             match self.indexes[j].key_kind {
                                 IndexKeyKind::Integer => {
-                                    let v = self.store.int_slice(c2).map(|s| s[slot]).unwrap_or(0);
+                                    let v = self.store.int_slice(c2).map(|s| s.get(slot)).unwrap_or(0);
                                     self.indexes[j].remove_int(v, slot as u32);
                                 }
                                 IndexKeyKind::Text => {
-                                    let txt = self.store.columns[c2].get_text(slot).to_string();
+                                    let txt = self.store.columns[c2].get_text_string(slot);
                                     self.indexes[j].remove_text(&txt, slot as u32);
                                 }
                             }
@@ -378,11 +381,11 @@ impl Table {
             if !self.store.is_null(col_idx, slot) {
                 match self.indexes[i].key_kind {
                     IndexKeyKind::Integer => {
-                        let v = self.store.int_slice(col_idx).map(|s| s[slot]).unwrap_or(0);
+                        let v = self.store.int_slice(col_idx).map(|s| s.get(slot)).unwrap_or(0);
                         self.indexes[i].remove_int(v, slot as u32);
                     }
                     IndexKeyKind::Text => {
-                        let txt = self.store.columns[col_idx].get_text(slot).to_string();
+                        let txt = self.store.columns[col_idx].get_text_string(slot);
                         self.indexes[i].remove_text(&txt, slot as u32);
                     }
                 }
@@ -404,11 +407,11 @@ impl Table {
                 if self.store.alive[s] != 0 && !self.store.is_null(col_idx, s) {
                     match key_kind {
                         IndexKeyKind::Integer => {
-                            let v = self.store.int_slice(col_idx).map(|sl| sl[s]).unwrap_or(0);
+                            let v = self.store.int_slice(col_idx).map(|sl| sl.get(s)).unwrap_or(0);
                             self.indexes[i].insert_int(v, s as u32)?;
                         }
                         IndexKeyKind::Text => {
-                            let txt = self.store.columns[col_idx].get_text(s).to_string();
+                            let txt = self.store.columns[col_idx].get_text_string(s);
                             self.indexes[i].insert_text(&txt, s as u32)?;
                         }
                     }
@@ -425,13 +428,14 @@ impl Table {
             return Value::Null;
         }
         match &self.store.columns[col] {
-            btree::ColumnStore::Integer(v) => Value::Integer(v[slot]),
+            btree::ColumnStore::Int32(v) => Value::Integer(v[slot] as i64),
+            btree::ColumnStore::Int64(v) => Value::Integer(v[slot]),
             btree::ColumnStore::Real(v) => Value::Real(v[slot]),
-            btree::ColumnStore::Text { .. } => {
-                Value::Text(self.store.columns[col].get_text(slot).to_string())
+            btree::ColumnStore::Text(_) => {
+                Value::Text(self.store.columns[col].get_text_string(slot))
             }
-            btree::ColumnStore::Blob { .. } => {
-                Value::Blob(self.store.columns[col].get_blob(slot).to_vec())
+            btree::ColumnStore::Blob(_) => {
+                Value::Blob(self.store.columns[col].get_blob_vec(slot))
             }
         }
     }
@@ -536,26 +540,36 @@ impl Table {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum UndoEntry {
     Insert {
-        table_name: String,
+        table_idx: u32,
         pk: i64,
     },
+    InsertRange {
+        table_idx: u32,
+        first_pk: i64,
+        count: u32,
+    },
     UpdateInt {
-        table_name: String,
-        slot: usize,
-        col: usize,
+        table_idx: u32,
+        slot: u32,
+        col: u32,
         old_val: i64,
     },
     UpdateRow {
-        table_name: String,
-        slot: usize,
-        old_row: Row,
+        table_idx: u32,
+        slot: u32,
+        row_idx: u32,
     },
-    Delete {
-        table_name: String,
+    DeleteSlot {
+        table_idx: u32,
+        slot: u32,
         pk: i64,
-        old_row: Row,
+    },
+    DeleteRow {
+        table_idx: u32,
+        pk: i64,
+        row_idx: u32,
     },
 }

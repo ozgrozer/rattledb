@@ -378,7 +378,7 @@ pub fn encode_insert_from_table_into(table: &Table, slot: usize, pk: i64, buf: &
             match table.schema.columns[c].data_type {
                 DataType::Integer => {
                     buf.push(1);
-                    let v = table.store.int_slice(c).map(|sl| sl[slot]).unwrap_or(0);
+                    let v = table.store.columns[c].get_int(slot);
                     push_i64(buf, v);
                 }
                 DataType::Real => {
@@ -388,14 +388,14 @@ pub fn encode_insert_from_table_into(table: &Table, slot: usize, pk: i64, buf: &
                 }
                 DataType::Text => {
                     buf.push(3);
-                    let t = table.store.columns[c].get_text(slot);
-                    push_str(buf, t);
+                    let t = table.store.columns[c].get_text_string(slot);
+                    push_str(buf, &t);
                 }
                 DataType::Blob => {
                     buf.push(4);
-                    let b = table.store.columns[c].get_blob(slot);
+                    let b = table.store.columns[c].get_blob_vec(slot);
                     push_u32(buf, b.len() as u32);
-                    buf.extend_from_slice(b);
+                    buf.extend_from_slice(&b);
                 }
             }
         }
@@ -403,12 +403,17 @@ pub fn encode_insert_from_table_into(table: &Table, slot: usize, pk: i64, buf: &
     }
 }
 
+pub fn encode_update_int_col_into(table_name: &str, pk: i64, col_idx: usize, val: i64, buf: &mut Vec<u8>) {
+    buf.clear();
+    push_str(buf, table_name);
+    push_i64(buf, pk);
+    push_u32(buf, col_idx as u32);
+    push_i64(buf, val);
+}
+
 pub fn encode_update_int_col(table_name: &str, pk: i64, col_idx: usize, val: i64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(table_name.len() + 24);
-    push_str(&mut buf, table_name);
-    push_i64(&mut buf, pk);
-    push_u32(&mut buf, col_idx as u32);
-    push_i64(&mut buf, val);
+    encode_update_int_col_into(table_name, pk, col_idx, val, &mut buf);
     buf
 }
 
@@ -421,17 +426,22 @@ pub fn decode_update_int_col(data: &[u8]) -> Result<(String, i64, usize, i64), S
     Ok((table, pk, col_idx, val))
 }
 
-pub fn encode_update_int_batch(table_name: &str, col_idx: usize, pairs: &[(i64, i64)]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(table_name.len() + 12 + pairs.len() * 16);
-    push_str(&mut buf, table_name);
-    push_u32(&mut buf, col_idx as u32);
-    push_u32(&mut buf, pairs.len() as u32);
+pub fn encode_update_int_batch_into(table_name: &str, col_idx: usize, pairs: &[(i64, i64)], buf: &mut Vec<u8>) {
+    buf.clear();
+    push_str(buf, table_name);
+    push_u32(buf, col_idx as u32);
+    push_u32(buf, pairs.len() as u32);
     let mut i = 0;
     while i < pairs.len() {
-        push_i64(&mut buf, pairs[i].0);
-        push_i64(&mut buf, pairs[i].1);
+        push_i64(buf, pairs[i].0);
+        push_i64(buf, pairs[i].1);
         i += 1;
     }
+}
+
+pub fn encode_update_int_batch(table_name: &str, col_idx: usize, pairs: &[(i64, i64)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(table_name.len() + 12 + pairs.len() * 16);
+    encode_update_int_batch_into(table_name, col_idx, pairs, &mut buf);
     buf
 }
 
@@ -451,10 +461,15 @@ pub fn decode_update_int_batch(data: &[u8]) -> Result<(String, usize, Vec<(i64, 
     Ok((table, col_idx, pairs))
 }
 
+pub fn encode_delete_into(table_name: &str, pk: i64, buf: &mut Vec<u8>) {
+    buf.clear();
+    push_str(buf, table_name);
+    push_i64(buf, pk);
+}
+
 pub fn encode_delete(table_name: &str, pk: i64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(table_name.len() + 12);
-    push_str(&mut buf, table_name);
-    push_i64(&mut buf, pk);
+    encode_delete_into(table_name, pk, &mut buf);
     buf
 }
 
@@ -540,7 +555,259 @@ fn apply_single_record(db: &mut Database, rec: &WalRecord) -> Result<(), String>
     }
 }
 
-/// Crash-safe WAL checkpoint: atomically writes a compacted snapshot of all live tables,
+const RDB2_MAGIC: &[u8; 4] = b"RDB2";
+
+#[inline]
+fn push_varint_u64(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+            buf.push(b);
+        } else {
+            buf.push(b);
+            break;
+        }
+    }
+}
+
+#[inline]
+fn push_varint_i64(buf: &mut Vec<u8>, v: i64) {
+    let zz = ((v << 1) ^ (v >> 63)) as u64;
+    push_varint_u64(buf, zz);
+}
+
+#[inline]
+fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut res: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        if *pos >= data.len() {
+            return Err("unexpected EOF reading varint".to_string());
+        }
+        let b = data[*pos];
+        *pos += 1;
+        res |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(res);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("varint overflow".to_string());
+        }
+    }
+}
+
+#[inline]
+fn read_varint_i64(data: &[u8], pos: &mut usize) -> Result<i64, String> {
+    let zz = read_varint_u64(data, pos)?;
+    Ok(((zz >> 1) as i64) ^ (-((zz & 1) as i64)))
+}
+
+#[inline]
+fn fnv1a_update(mut h: u32, bytes: &[u8]) -> u32 {
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    h
+}
+
+fn flush_ckpt_buf(f: &mut std::fs::File, buf: &mut Vec<u8>, hash: &mut u32) -> Result<(), String> {
+    if !buf.is_empty() {
+        *hash = fnv1a_update(*hash, buf);
+        f.write_all(buf)
+            .map_err(|e| format!("checkpoint write failed: {:?}", e))?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+/// Loads a compact RDB2 snapshot if present; returns Ok(true) if loaded, Ok(false) if legacy/empty.
+pub fn load_rdb2_snapshot(db: &mut Database, path: &str) -> Result<bool, String> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    };
+    if data.len() < 12 || &data[0..4] != RDB2_MAGIC {
+        return Ok(false);
+    }
+    let body = &data[0..data.len() - 4];
+    let expected_hash = read_u32_le(&data, data.len() - 4);
+    let actual_hash = fnv1a_update(2166136261u32, body);
+    if actual_hash != expected_hash {
+        return Err("corrupted RDB2 snapshot checksum".to_string());
+    }
+
+    let mut pos: usize = 4;
+    let table_count = read_u32_le(body, pos) as usize;
+    pos += 4;
+
+    let mut t = 0;
+    while t < table_count {
+        if pos + 4 > body.len() {
+            return Err("truncated RDB2 table header".to_string());
+        }
+        let ct_len = read_u32_le(body, pos) as usize;
+        pos += 4;
+        if pos + ct_len > body.len() {
+            return Err("truncated RDB2 create table".to_string());
+        }
+        let ct_stmt = decode_create_table(&body[pos..pos + ct_len])?;
+        pos += ct_len;
+        let tname = ct_stmt.name.clone();
+        db.apply_wal_create_table(&ct_stmt)?;
+
+        if pos + 4 > body.len() {
+            return Err("truncated RDB2 index count".to_string());
+        }
+        let idx_count = read_u32_le(body, pos) as usize;
+        pos += 4;
+        let mut ix = 0;
+        while ix < idx_count {
+            let ci_len = read_u32_le(body, pos) as usize;
+            pos += 4;
+            let ci_stmt = decode_create_index(&body[pos..pos + ci_len])?;
+            pos += ci_len;
+            db.apply_wal_create_index(&ci_stmt)?;
+            ix += 1;
+        }
+
+        let live_count = read_u32_le(body, pos) as usize;
+        pos += 4;
+        let tidx = db.find_table_idx(&tname)?;
+        let table = db.table_mut(tidx)?;
+        let pk_col = table.schema.pk_col;
+        let ncols = table.schema.columns.len();
+
+        // Read PKs first if implicit rowid (or read PK column later if pk_col.is_some())
+        let mut pks: Vec<i64> = Vec::with_capacity(live_count);
+        if pk_col.is_none() {
+            let mut prev: i64 = 0;
+            let mut r = 0;
+            while r < live_count {
+                let d = read_varint_i64(body, &mut pos)?;
+                prev = prev.wrapping_add(d);
+                pks.push(prev);
+                r += 1;
+            }
+        }
+
+        // Pre-allocate slots if pk_col is None; if pk_col is Some, we allocate slots on the fly or after reading pk_col.
+        // Actually, allocate slots 0..live_count directly in TableStore, then populate pk_index!
+        let mut r = 0;
+        while r < live_count {
+            table.store.alive.push(1);
+            let mut c = 0;
+            while c < ncols {
+                table.store.columns[c].push_default();
+                c += 1;
+            }
+            if pk_col.is_none() {
+                table.store.implicit_pk.push(pks[r]);
+            }
+            r += 1;
+        }
+        table.store.live_count = live_count;
+
+        let mut c = 0;
+        while c < ncols {
+            let has_nulls = body[pos];
+            pos += 1;
+            if has_nulls != 0 {
+                let nbytes = (live_count + 7) >> 3;
+                let mut r2 = 0;
+                while r2 < live_count {
+                    let b = body[pos + (r2 >> 3)];
+                    if ((b >> (r2 & 7)) & 1) != 0 {
+                        table.store.set_null(c, r2, true);
+                    }
+                    r2 += 1;
+                }
+                pos += nbytes;
+            }
+            match table.schema.columns[c].data_type {
+                DataType::Integer => {
+                    let mut prev: i64 = 0;
+                    let mut r2 = 0;
+                    while r2 < live_count {
+                        if !table.store.is_null(c, r2) {
+                            let d = read_varint_i64(body, &mut pos)?;
+                            prev = prev.wrapping_add(d);
+                            table.store.columns[c].set_int(r2, prev);
+                        }
+                        r2 += 1;
+                    }
+                }
+                DataType::Real => {
+                    let mut r2 = 0;
+                    while r2 < live_count {
+                        if !table.store.is_null(c, r2) {
+                            let bits = read_u64_le(body, pos);
+                            pos += 8;
+                            table.store.columns[c].set_real(r2, f64::from_bits(bits));
+                        }
+                        r2 += 1;
+                    }
+                }
+                DataType::Text => {
+                    let mut prev_buf: Vec<u8> = Vec::with_capacity(64);
+                    let mut r2 = 0;
+                    while r2 < live_count {
+                        if !table.store.is_null(c, r2) {
+                            let shared = body[pos] as usize;
+                            pos += 1;
+                            let suffix_len = read_varint_u64(body, &mut pos)? as usize;
+                            prev_buf.truncate(shared);
+                            prev_buf.extend_from_slice(&body[pos..pos + suffix_len]);
+                            pos += suffix_len;
+                            if let Ok(st) = std::str::from_utf8(&prev_buf) {
+                                table.store.columns[c].set_text(r2, st);
+                            }
+                        }
+                        r2 += 1;
+                    }
+                }
+                DataType::Blob => {
+                    let mut r2 = 0;
+                    while r2 < live_count {
+                        if !table.store.is_null(c, r2) {
+                            let blen = read_varint_u64(body, &mut pos)? as usize;
+                            table.store.columns[c].set_blob(r2, &body[pos..pos + blen]);
+                            pos += blen;
+                        }
+                        r2 += 1;
+                    }
+                }
+            }
+            c += 1;
+        }
+
+        // Populate pk_index, next_auto_pk, and secondary indexes
+        let mut max_pk: i64 = 0;
+        let mut r3 = 0;
+        while r3 < live_count {
+            let pk = table.store.get_pk(r3);
+            table.store.pk_index.insert(pk, r3 as u32);
+            if pk >= max_pk {
+                max_pk = pk + 1;
+            }
+            r3 += 1;
+        }
+        if max_pk > table.store.next_auto_pk {
+            table.store.next_auto_pk = max_pk;
+        }
+        let _ = table.rebuild_all_secondary_indexes();
+        t += 1;
+    }
+
+    Ok(true)
+}
+
+/// Crash-safe WAL checkpoint: atomically writes a compact columnar RDB2 snapshot of all live tables,
 /// indexes, and rows to the main .db file (via tmp + fsync + rename), then truncates -wal to 0 bytes.
 pub fn checkpoint_database(db: &mut Database) -> Result<(), String> {
     if db.wal.mode == DurabilityMode::Memory {
@@ -557,54 +824,180 @@ pub fn checkpoint_database(db: &mut Database) -> Result<(), String> {
         .open(&tmp_path)
         .map_err(|e| format!("checkpoint open tmp failed: {:?}", e))?;
 
-    let mut frame_buf: Vec<u8> = Vec::with_capacity(65536 + 4096);
-    let mut lsn: u64 = 1;
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let mut hash: u32 = 2166136261u32;
+
+    out.extend_from_slice(RDB2_MAGIC);
+    let mut live_tables: u32 = 0;
+    let mut t = 0;
+    while t < db.tables.len() {
+        if db.tables[t].is_some() {
+            live_tables += 1;
+        }
+        t += 1;
+    }
+    push_u32(&mut out, live_tables);
 
     let mut t = 0;
     while t < db.tables.len() {
         if let Some(ref table) = db.tables[t] {
             let ct = encode_create_table(&table.schema.name, &table.schema.columns);
-            Wal::encode_frame(&mut frame_buf, lsn, WalRecordKind::CreateTable, &ct);
-            lsn += 1;
+            push_u32(&mut out, ct.len() as u32);
+            out.extend_from_slice(&ct);
 
+            let mut non_auto: usize = 0;
+            let mut ix = 0;
+            while ix < table.indexes.len() {
+                if !table.indexes[ix].name.starts_with("sqlite_autoindex_") {
+                    non_auto += 1;
+                }
+                ix += 1;
+            }
+            push_u32(&mut out, non_auto as u32);
             let mut ix = 0;
             while ix < table.indexes.len() {
                 let idx = &table.indexes[ix];
                 if !idx.name.starts_with("sqlite_autoindex_") {
                     let col_name = &table.schema.columns[idx.col_idx].name;
                     let ci = encode_create_index(&idx.name, &table.schema.name, col_name, idx.unique);
-                    Wal::encode_frame(&mut frame_buf, lsn, WalRecordKind::CreateIndex, &ci);
-                    lsn += 1;
+                    push_u32(&mut out, ci.len() as u32);
+                    out.extend_from_slice(&ci);
                 }
                 ix += 1;
             }
 
+            let live_count = table.store.live_count as u32;
+            push_u32(&mut out, live_count);
             let n = table.store.alive.len();
-            let mut s = 0;
-            while s < n {
-                if table.store.alive[s] != 0 {
-                    let pk = table.store.slot_pk[s];
-                    let ins = encode_insert_from_table(table, s, pk);
-                    Wal::encode_frame(&mut frame_buf, lsn, WalRecordKind::Insert, &ins);
-                    lsn += 1;
-                    if frame_buf.len() >= 65536 {
-                        f.write_all(&frame_buf)
-                            .map_err(|e| format!("checkpoint write failed: {:?}", e))?;
-                        frame_buf.clear();
+
+            if table.schema.pk_col.is_none() {
+                let mut prev: i64 = 0;
+                let mut s = 0;
+                while s < n {
+                    if table.store.alive[s] != 0 {
+                        let pk = table.store.get_pk(s);
+                        push_varint_i64(&mut out, pk.wrapping_sub(prev));
+                        prev = pk;
+                        if out.len() >= 4096 {
+                            flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                        }
+                    }
+                    s += 1;
+                }
+            }
+
+            let ncols = table.schema.columns.len();
+            let mut c = 0;
+            while c < ncols {
+                let has_nulls = table.store.has_nulls(c);
+                out.push(if has_nulls { 1 } else { 0 });
+                if has_nulls {
+                    let mut byte: u8 = 0;
+                    let mut bit: u8 = 0;
+                    let mut s = 0;
+                    while s < n {
+                        if table.store.alive[s] != 0 {
+                            if table.store.is_null(c, s) {
+                                byte |= 1u8 << bit;
+                            }
+                            bit += 1;
+                            if bit == 8 {
+                                out.push(byte);
+                                byte = 0;
+                                bit = 0;
+                                if out.len() >= 4096 {
+                                    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                                }
+                            }
+                        }
+                        s += 1;
+                    }
+                    if bit > 0 {
+                        out.push(byte);
                     }
                 }
-                s += 1;
+
+                match table.schema.columns[c].data_type {
+                    DataType::Integer => {
+                        let mut prev: i64 = 0;
+                        let mut s = 0;
+                        while s < n {
+                            if table.store.alive[s] != 0 && !table.store.is_null(c, s) {
+                                let v = table.store.columns[c].get_int(s);
+                                push_varint_i64(&mut out, v.wrapping_sub(prev));
+                                prev = v;
+                                if out.len() >= 4096 {
+                                    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                                }
+                            }
+                            s += 1;
+                        }
+                    }
+                    DataType::Real => {
+                        let rslice = table.store.real_slice(c);
+                        let mut s = 0;
+                        while s < n {
+                            if table.store.alive[s] != 0 && !table.store.is_null(c, s) {
+                                let v = rslice.map(|sl| sl[s]).unwrap_or(0.0);
+                                push_u64(&mut out, v.to_bits());
+                                if out.len() >= 4096 {
+                                    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                                }
+                            }
+                            s += 1;
+                        }
+                    }
+                    DataType::Text => {
+                        let mut prev_bytes: Vec<u8> = Vec::with_capacity(64);
+                        let mut cur_bytes: Vec<u8> = Vec::with_capacity(64);
+                        let mut s = 0;
+                        while s < n {
+                            if table.store.alive[s] != 0 && !table.store.is_null(c, s) {
+                                table.store.columns[c].read_text_bytes_into(s, &mut cur_bytes);
+                                let max_sh = prev_bytes.len().min(cur_bytes.len()).min(255);
+                                let mut sh = 0;
+                                while sh < max_sh && prev_bytes[sh] == cur_bytes[sh] {
+                                    sh += 1;
+                                }
+                                out.push(sh as u8);
+                                push_varint_u64(&mut out, (cur_bytes.len() - sh) as u64);
+                                out.extend_from_slice(&cur_bytes[sh..]);
+                                prev_bytes.clear();
+                                prev_bytes.extend_from_slice(&cur_bytes);
+                                if out.len() >= 4096 {
+                                    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                                }
+                            }
+                            s += 1;
+                        }
+                    }
+                    DataType::Blob => {
+                        let mut cur_bytes: Vec<u8> = Vec::with_capacity(64);
+                        let mut s = 0;
+                        while s < n {
+                            if table.store.alive[s] != 0 && !table.store.is_null(c, s) {
+                                table.store.columns[c].read_blob_bytes_into(s, &mut cur_bytes);
+                                push_varint_u64(&mut out, cur_bytes.len() as u64);
+                                out.extend_from_slice(&cur_bytes);
+                                if out.len() >= 4096 {
+                                    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+                                }
+                            }
+                            s += 1;
+                        }
+                    }
+                }
+                c += 1;
             }
         }
         t += 1;
     }
 
-    Wal::encode_frame(&mut frame_buf, lsn, WalRecordKind::Commit, &[]);
-    if !frame_buf.is_empty() {
-        f.write_all(&frame_buf)
-            .map_err(|e| format!("checkpoint write failed: {:?}", e))?;
-        frame_buf.clear();
-    }
+    flush_ckpt_buf(&mut f, &mut out, &mut hash)?;
+    let mut trailer = [0u8; 4];
+    write_u32_le(&mut trailer, 0, hash);
+    f.write_all(&trailer)
+        .map_err(|e| format!("checkpoint trailer write failed: {:?}", e))?;
     f.sync_data()
         .map_err(|e| format!("checkpoint sync failed: {:?}", e))?;
     drop(f);

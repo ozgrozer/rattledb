@@ -9,5 +9,5 @@ pub mod tree;
 
 pub use secondary_index::{IndexKeyKind, SecondaryIndex};
 pub use storage::PAGE_SIZE;
-pub use table_store::{ColumnKind, ColumnStore, TableStore, TextSpan};
+pub use table_store::{ColumnKind, ColumnStore, IntSlice, TableStore};
 pub use tree::{BPlusTree, NODE_CAP};

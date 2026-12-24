@@ -91,7 +91,7 @@ pub fn exec_select_plan(
             let mut rows = Vec::new();
             let mut i = 0;
             while i < n {
-                if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                if alive[i] != 0 && eval_int_cmp(fslice.get(i), *op, rhs) {
                     rows.push(table.read_row(i, proj_cols));
                 }
                 i += 1;
@@ -655,7 +655,7 @@ pub fn exec_drain_select_plan(
                     let s = slot as usize;
                     if alive[s] != 0 {
                         count += 1;
-                        acc = acc.wrapping_add(c0_slice[s]);
+                        acc = acc.wrapping_add(c0_slice.get(s));
                     }
                 });
             } else {
@@ -688,15 +688,15 @@ pub fn exec_drain_select_plan(
             let mut i: usize = 0;
             if let Some(c0) = c0_slice {
                 while i < n {
-                    if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                    if alive[i] != 0 && eval_int_cmp(fslice.get(i), *op, rhs) {
                         count += 1;
-                        acc = acc.wrapping_add(c0[i]);
+                        acc = acc.wrapping_add(c0.get(i));
                     }
                     i += 1;
                 }
             } else {
                 while i < n {
-                    if alive[i] != 0 && eval_int_cmp(fslice[i], *op, rhs) {
+                    if alive[i] != 0 && eval_int_cmp(fslice.get(i), *op, rhs) {
                         count += 1;
                     }
                     i += 1;
@@ -752,7 +752,7 @@ pub fn exec_drain_select_plan(
                     while i < n {
                         if alive[i] != 0 {
                             count += 1;
-                            acc = acc.wrapping_add(c0[i]);
+                            acc = acc.wrapping_add(c0.get(i));
                         }
                         i += 1;
                     }
@@ -791,7 +791,7 @@ pub fn top_k_int_slots(table: &Table, order_col: usize, desc: bool, k: usize) ->
         // Looking for K largest values; threshold is current smallest among top-K (heap[0].0)
         while i < n {
             if alive[i] != 0 {
-                let v = slice[i];
+                let v = slice.get(i);
                 if heap.len() < k {
                     heap.push((v, i));
                     if heap.len() == k {
@@ -810,7 +810,7 @@ pub fn top_k_int_slots(table: &Table, order_col: usize, desc: bool, k: usize) ->
         // Looking for K smallest values; threshold is current largest among top-K (heap[0].0)
         while i < n {
             if alive[i] != 0 {
-                let v = slice[i];
+                let v = slice.get(i);
                 if heap.len() < k {
                     heap.push((v, i));
                     if heap.len() == k {
@@ -865,7 +865,8 @@ pub fn max_to_front(arr: &mut [(i64, usize)]) {
 
 pub fn read_col_i64(table: &Table, col: usize, slot: usize) -> i64 {
     match &table.store.columns[col] {
-        ColumnStore::Integer(v) => v[slot],
+        ColumnStore::Int32(v) => v[slot] as i64,
+        ColumnStore::Int64(v) => v[slot],
         ColumnStore::Real(v) => v[slot] as i64,
         _ => 0,
     }
@@ -1945,17 +1946,18 @@ pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp:
         return std::cmp::Ordering::Greater;
     }
     match &table.store.columns[col] {
-        ColumnStore::Integer(v) => v[a].cmp(&v[b]),
+        ColumnStore::Int32(v) => v[a].cmp(&v[b]),
+        ColumnStore::Int64(v) => v[a].cmp(&v[b]),
         ColumnStore::Real(v) => {
             if v[a] < v[b] { std::cmp::Ordering::Less }
             else if v[a] > v[b] { std::cmp::Ordering::Greater }
             else { std::cmp::Ordering::Equal }
         }
-        ColumnStore::Text { .. } => {
-            table.store.columns[col].get_text(a).cmp(table.store.columns[col].get_text(b))
+        ColumnStore::Text(_) => {
+            table.store.columns[col].get_text_string(a).cmp(&table.store.columns[col].get_text_string(b))
         }
-        ColumnStore::Blob { .. } => {
-            table.store.columns[col].get_blob(a).cmp(table.store.columns[col].get_blob(b))
+        ColumnStore::Blob(_) => {
+            table.store.columns[col].get_blob_vec(a).cmp(&table.store.columns[col].get_blob_vec(b))
         }
     }
 }

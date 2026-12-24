@@ -17,7 +17,7 @@ use crate::pager::DurabilityMode;
 
 pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
 pub const WAL_HEADER_SIZE: usize = 24;
-const WAL_BUFFER_FLUSH_THRESHOLD: usize = 262144;
+const WAL_BUFFER_FLUSH_THRESHOLD: usize = 7168;
 const WAL_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
 
 #[inline]
@@ -129,7 +129,7 @@ impl Wal {
             allocated_len: cur_len,
             txn_bytes: 0,
             next_lsn: 1,
-            buf: Vec::with_capacity(WAL_BUFFER_FLUSH_THRESHOLD + 4096),
+            buf: Vec::with_capacity(8192),
         })
     }
 
@@ -149,13 +149,26 @@ impl Wal {
         write_u32_le(&mut hdr, 16, payload.len() as u32);
         let csum = wal_checksum32(&hdr[0..20], payload);
         write_u32_le(&mut hdr, 20, csum);
-        self.buf.extend_from_slice(&hdr);
-        if !payload.is_empty() {
-            self.buf.extend_from_slice(payload);
-        }
-
-        if self.buf.len() >= WAL_BUFFER_FLUSH_THRESHOLD {
+        if !self.buf.is_empty() && self.buf.len() + total > 8192 {
             self.flush_buffer(false)?;
+        }
+        if total > 8192 {
+            if let Some(ref file) = self.file {
+                file.write_all_at(&hdr, self.write_offset)?;
+                self.write_offset += hdr.len() as u64;
+                if !payload.is_empty() {
+                    file.write_all_at(payload, self.write_offset)?;
+                    self.write_offset += payload.len() as u64;
+                }
+            }
+        } else {
+            self.buf.extend_from_slice(&hdr);
+            if !payload.is_empty() {
+                self.buf.extend_from_slice(payload);
+            }
+            if self.buf.len() >= WAL_BUFFER_FLUSH_THRESHOLD {
+                self.flush_buffer(false)?;
+            }
         }
         Ok(lsn)
     }

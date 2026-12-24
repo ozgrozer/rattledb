@@ -788,7 +788,7 @@ pub fn run_aggregate(
                         let mut i = 0;
                         while i < n {
                             if alive[i] != 0 && !table.store.is_null(col, i) {
-                                sum += slice[i] as f64;
+                                sum += slice.get(i) as f64;
                             }
                             i += 1;
                         }
@@ -811,7 +811,7 @@ pub fn run_aggregate(
                         let mut i = 0;
                         while i < n {
                             if alive[i] != 0 && !table.store.is_null(col, i) {
-                                sum = sum.wrapping_add(slice[i]);
+                                sum = sum.wrapping_add(slice.get(i));
                                 cnt += 1;
                             }
                             i += 1;
@@ -849,7 +849,7 @@ pub fn run_aggregate(
                         let mut i = 0;
                         while i < n {
                             if alive[i] != 0 && !table.store.is_null(col, i) {
-                                let v = slice[i];
+                                let v = slice.get(i);
                                 if !found || v < best {
                                     best = v;
                                     found = true;
@@ -883,7 +883,7 @@ pub fn run_aggregate(
                         let mut i = 0;
                         while i < n {
                             if alive[i] != 0 && !table.store.is_null(col, i) {
-                                let v = slice[i];
+                                let v = slice.get(i);
                                 if !found || v > best {
                                     best = v;
                                     found = true;
@@ -950,27 +950,66 @@ pub fn run_aggregate(
     Ok(out)
 }
 
-/// 4-way unrolled integer column sum over contiguous Vec<i64>.
-pub fn sum_int_column(slice: &[i64], alive: &[u8], nulls: &[u8]) -> i64 {
-    let n = slice.len();
-    let mut s0: i64 = 0;
-    let mut s1: i64 = 0;
-    let mut s2: i64 = 0;
-    let mut s3: i64 = 0;
-    let mut i: usize = 0;
-    while i + 4 <= n {
-        if alive[i] != 0 && nulls[i] == 0 { s0 = s0.wrapping_add(slice[i]); }
-        if alive[i + 1] != 0 && nulls[i + 1] == 0 { s1 = s1.wrapping_add(slice[i + 1]); }
-        if alive[i + 2] != 0 && nulls[i + 2] == 0 { s2 = s2.wrapping_add(slice[i + 2]); }
-        if alive[i + 3] != 0 && nulls[i + 3] == 0 { s3 = s3.wrapping_add(slice[i + 3]); }
-        i += 4;
-    }
-    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    while i < n {
-        if alive[i] != 0 && nulls[i] == 0 {
-            total = total.wrapping_add(slice[i]);
+/// 4-way unrolled integer column sum over contiguous i32 or i64 slice.
+pub fn sum_int_column(slice: btree::IntSlice<'_>, alive: &[u8], nulls: &Option<Vec<u64>>) -> i64 {
+    match (slice, nulls) {
+        (btree::IntSlice::I32(sl), None) => {
+            let n = sl.len();
+            let mut s0: i64 = 0;
+            let mut s1: i64 = 0;
+            let mut s2: i64 = 0;
+            let mut s3: i64 = 0;
+            let mut i: usize = 0;
+            while i + 4 <= n {
+                if alive[i] != 0 { s0 = s0.wrapping_add(sl[i] as i64); }
+                if alive[i + 1] != 0 { s1 = s1.wrapping_add(sl[i + 1] as i64); }
+                if alive[i + 2] != 0 { s2 = s2.wrapping_add(sl[i + 2] as i64); }
+                if alive[i + 3] != 0 { s3 = s3.wrapping_add(sl[i + 3] as i64); }
+                i += 4;
+            }
+            let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+            while i < n {
+                if alive[i] != 0 { total = total.wrapping_add(sl[i] as i64); }
+                i += 1;
+            }
+            total
         }
-        i += 1;
+        (btree::IntSlice::I64(sl), None) => {
+            let n = sl.len();
+            let mut s0: i64 = 0;
+            let mut s1: i64 = 0;
+            let mut s2: i64 = 0;
+            let mut s3: i64 = 0;
+            let mut i: usize = 0;
+            while i + 4 <= n {
+                if alive[i] != 0 { s0 = s0.wrapping_add(sl[i]); }
+                if alive[i + 1] != 0 { s1 = s1.wrapping_add(sl[i + 1]); }
+                if alive[i + 2] != 0 { s2 = s2.wrapping_add(sl[i + 2]); }
+                if alive[i + 3] != 0 { s3 = s3.wrapping_add(sl[i + 3]); }
+                i += 4;
+            }
+            let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+            while i < n {
+                if alive[i] != 0 { total = total.wrapping_add(sl[i]); }
+                i += 1;
+            }
+            total
+        }
+        (_, Some(bits)) => {
+            let n = slice.len();
+            let mut total: i64 = 0;
+            let mut i: usize = 0;
+            while i < n {
+                if alive[i] != 0 {
+                    let w = i >> 6;
+                    let is_null = w < bits.len() && ((bits[w] >> (i & 63)) & 1) != 0;
+                    if !is_null {
+                        total = total.wrapping_add(slice.get(i));
+                    }
+                }
+                i += 1;
+            }
+            total
+        }
     }
-    total
 }

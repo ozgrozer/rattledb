@@ -1,13 +1,20 @@
-// Hybrid dense columnar table slab + clustered B+tree primary key index.
+// Compact dense columnar table slab + clustered B+tree primary key index.
 //
-// Why this crushes row-oriented bytecode VMs on both OLTP and analytical SQL:
-// - Every numeric column is a contiguous Vec<i64> or Vec<f64> (L2-cache friendly).
-// - Every TEXT/BLOB column packs bytes into a single contiguous Vec<u8> arena with
-//   (offset, len) spans — zero per-row heap allocations!
-// - Point lookups & range scans go through BPlusTree (pk -> u32 slot) and index
-//   straight into the column arrays with zero varint decoding.
+// Design for both speed and minimal memory footprint:
+// - Integer columns start as Vec<i32> (4 B/row) and auto-promote to Vec<i64> on overflow.
+// - TEXT/BLOB columns accumulate 256 rows in a single reused active block, then seal
+//   prefix/suffix-stripped rows into a single contiguous Vec<u8> slab — eliminating
+//   thousands of per-block heap allocations, avoiding huge-page small-segment spillover,
+//   and keeping O(1) random access.
+// - Lazy per-column NULL bitsets (0 bytes allocated for NOT NULL columns).
+// - Implicit PK storage is skipped when pk_col is present (reads directly from the PK column).
 
+use std::collections::HashMap;
 use crate::tree::BPlusTree;
+
+const TBLOCK_SHIFT: usize = 8; // 256 rows per block
+const TBLOCK_SIZE: usize = 1 << TBLOCK_SHIFT;
+const TBLOCK_MASK: usize = TBLOCK_SIZE - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
@@ -17,63 +24,401 @@ pub enum ColumnKind {
     Blob,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextSpan {
-    pub off: u32,
-    pub len: u32,
+#[derive(Debug, Clone, Copy)]
+pub enum IntSlice<'a> {
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl<'a> IntSlice<'a> {
+    #[inline]
+    pub fn get(self, idx: usize) -> i64 {
+        match self {
+            IntSlice::I32(s) => s[idx] as i64,
+            IntSlice::I64(s) => s[idx],
+        }
+    }
+
+    #[inline]
+    pub fn len(self) -> usize {
+        match self {
+            IntSlice::I32(s) => s.len(),
+            IntSlice::I64(s) => s.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SealedBlockMeta {
+    data_off: u32,
+    prefix_len: u16,
+    suffix_len: u16,
+    ends_off: u32,
+    fixed_mid_len: u16, // u16::MAX means variable-length (use ends_off)
+    is_32: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBlock {
+    data: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl ActiveBlock {
+    fn new() -> ActiveBlock {
+        ActiveBlock {
+            data: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.data.clear();
+        self.ends.clear();
+    }
+
+    #[inline]
+    fn push_empty(&mut self) {
+        self.ends.push(self.data.len() as u32);
+    }
+
+    #[inline]
+    fn raw_range(&self, idx: usize) -> (usize, usize) {
+        let start = if idx == 0 { 0 } else { self.ends[idx - 1] as usize };
+        let end = self.ends[idx] as usize;
+        (start, end)
+    }
+
+    #[inline]
+    fn raw_slice(&self, idx: usize) -> &[u8] {
+        let (s, e) = self.raw_range(idx);
+        &self.data[s..e]
+    }
+
+    fn set_slice(&mut self, idx: usize, bytes: &[u8]) {
+        let n = self.ends.len();
+        let (start, end) = self.raw_range(idx);
+        if idx + 1 == n && start == end && end == self.data.len() {
+            self.data.extend_from_slice(bytes);
+            self.ends[idx] = self.data.len() as u32;
+            return;
+        }
+        let old_len = end - start;
+        if bytes.len() == old_len {
+            self.data[start..end].copy_from_slice(bytes);
+            return;
+        }
+        let new_total = self.data.len() - old_len + bytes.len();
+        let mut new_data = Vec::with_capacity(new_total);
+        new_data.extend_from_slice(&self.data[0..start]);
+        new_data.extend_from_slice(bytes);
+        new_data.extend_from_slice(&self.data[end..]);
+        self.data = new_data;
+        let delta = (bytes.len() as isize) - (old_len as isize);
+        let mut j = idx;
+        while j < n {
+            self.ends[j] = ((self.ends[j] as isize) + delta) as u32;
+            j += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TextArena {
+    sealed_meta: Vec<SealedBlockMeta>,
+    sealed_data: Vec<u8>,
+    active: ActiveBlock,
+    overrides: Option<HashMap<usize, Vec<u8>>>,
+}
+
+impl TextArena {
+    pub fn new() -> TextArena {
+        TextArena {
+            sealed_meta: Vec::new(),
+            sealed_data: Vec::new(),
+            active: ActiveBlock::new(),
+            overrides: None,
+        }
+    }
+
+    fn seal_active(&mut self) {
+        let n = self.active.len();
+        if n == 0 {
+            return;
+        }
+        let first = self.active.raw_slice(0);
+        let mut plen = first.len().min(65535);
+        let mut i = 1;
+        while i < n && plen > 0 {
+            let cur = self.active.raw_slice(i);
+            let lim = plen.min(cur.len());
+            let mut k = 0;
+            while k < lim && first[k] == cur[k] {
+                k += 1;
+            }
+            plen = k;
+            i += 1;
+        }
+
+        let mut slen = (first.len() - plen).min(65535);
+        let mut i = 1;
+        while i < n && slen > 0 {
+            let cur = self.active.raw_slice(i);
+            let avail = if cur.len() > plen { cur.len() - plen } else { 0 };
+            let lim = slen.min(avail);
+            let mut k = 0;
+            while k < lim && first[first.len() - 1 - k] == cur[cur.len() - 1 - k] {
+                k += 1;
+            }
+            slen = k;
+            i += 1;
+        }
+
+        if plen + slen < 2 {
+            plen = 0;
+            slen = 0;
+        }
+
+        let data_off = self.sealed_data.len() as u32;
+        if plen > 0 {
+            self.sealed_data.extend_from_slice(&first[0..plen]);
+        }
+        if slen > 0 {
+            self.sealed_data.extend_from_slice(&first[first.len() - slen..]);
+        }
+        let mids_start = self.sealed_data.len();
+        let first_mid = first.len() - plen - slen;
+        let mut all_same_len = first_mid < 65535;
+        let mut j = 0;
+        while j < n {
+            let s = self.active.raw_slice(j);
+            let mlen = s.len() - plen - slen;
+            if mlen != first_mid {
+                all_same_len = false;
+            }
+            self.sealed_data.extend_from_slice(&s[plen..s.len() - slen]);
+            j += 1;
+        }
+        let mids_total = self.sealed_data.len() - mids_start;
+        let ends_off = self.sealed_data.len() as u32;
+        let (fixed_mid_len, is_32) = if all_same_len {
+            (first_mid as u16, false)
+        } else {
+            let is32 = mids_total > 65535;
+            let mut acc: usize = 0;
+            let mut j2 = 0;
+            while j2 < n {
+                let s = self.active.raw_slice(j2);
+                acc += s.len() - plen - slen;
+                if is32 {
+                    let b = (acc as u32).to_le_bytes();
+                    self.sealed_data.extend_from_slice(&b);
+                } else {
+                    let b = (acc as u16).to_le_bytes();
+                    self.sealed_data.extend_from_slice(&b);
+                }
+                j2 += 1;
+            }
+            (u16::MAX, is32)
+        };
+
+        self.sealed_meta.push(SealedBlockMeta {
+            data_off,
+            prefix_len: plen as u16,
+            suffix_len: slen as u16,
+            ends_off,
+            fixed_mid_len,
+            is_32,
+        });
+        self.active.reset();
+    }
+
+    #[inline]
+    pub fn push_empty(&mut self) {
+        if self.active.len() >= TBLOCK_SIZE {
+            self.seal_active();
+        }
+        self.active.push_empty();
+    }
+
+    #[inline]
+    pub fn set_bytes(&mut self, slot: usize, bytes: &[u8]) {
+        let bidx = slot >> TBLOCK_SHIFT;
+        let idx = slot & TBLOCK_MASK;
+        if bidx < self.sealed_meta.len() {
+            if self.overrides.is_none() {
+                self.overrides = Some(HashMap::new());
+            }
+            if let Some(ref mut map) = self.overrides {
+                map.insert(slot, bytes.to_vec());
+            }
+            return;
+        }
+        self.active.set_slice(idx, bytes);
+    }
+
+    #[inline]
+    fn sealed_parts(&self, bidx: usize, idx: usize) -> (&[u8], &[u8], &[u8]) {
+        let m = self.sealed_meta[bidx];
+        let d0 = m.data_off as usize;
+        let plen = m.prefix_len as usize;
+        let slen = m.suffix_len as usize;
+        let pref = &self.sealed_data[d0..d0 + plen];
+        let suff = &self.sealed_data[d0 + plen..d0 + plen + slen];
+        let mids_base = d0 + plen + slen;
+        if m.fixed_mid_len != u16::MAX {
+            let fl = m.fixed_mid_len as usize;
+            let start = idx * fl;
+            return (pref, &self.sealed_data[mids_base + start..mids_base + start + fl], suff);
+        }
+        let e0 = m.ends_off as usize;
+        let (start, end) = if !m.is_32 {
+            let s = if idx == 0 {
+                0
+            } else {
+                let p = e0 + (idx - 1) * 2;
+                u16::from_le_bytes([self.sealed_data[p], self.sealed_data[p + 1]]) as usize
+            };
+            let p2 = e0 + idx * 2;
+            let e = u16::from_le_bytes([self.sealed_data[p2], self.sealed_data[p2 + 1]]) as usize;
+            (s, e)
+        } else {
+            let s = if idx == 0 {
+                0
+            } else {
+                let p = e0 + (idx - 1) * 4;
+                u32::from_le_bytes([
+                    self.sealed_data[p],
+                    self.sealed_data[p + 1],
+                    self.sealed_data[p + 2],
+                    self.sealed_data[p + 3],
+                ]) as usize
+            };
+            let p2 = e0 + idx * 4;
+            let e = u32::from_le_bytes([
+                self.sealed_data[p2],
+                self.sealed_data[p2 + 1],
+                self.sealed_data[p2 + 2],
+                self.sealed_data[p2 + 3],
+            ]) as usize;
+            (s, e)
+        };
+        (pref, &self.sealed_data[mids_base + start..mids_base + end], suff)
+    }
+
+    #[inline]
+    pub fn read_bytes_into(&self, slot: usize, out: &mut Vec<u8>) {
+        out.clear();
+        if let Some(ref map) = self.overrides {
+            if let Some(v) = map.get(&slot) {
+                out.extend_from_slice(v);
+                return;
+            }
+        }
+        let bidx = slot >> TBLOCK_SHIFT;
+        let idx = slot & TBLOCK_MASK;
+        if bidx < self.sealed_meta.len() {
+            let (pref, mid, suff) = self.sealed_parts(bidx, idx);
+            out.reserve(pref.len() + mid.len() + suff.len());
+            out.extend_from_slice(pref);
+            out.extend_from_slice(mid);
+            out.extend_from_slice(suff);
+        } else {
+            out.extend_from_slice(self.active.raw_slice(idx));
+        }
+    }
+
+    #[inline]
+    pub fn get_string(&self, slot: usize) -> String {
+        let mut buf = Vec::new();
+        self.read_bytes_into(slot, &mut buf);
+        match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get_vec(&self, slot: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.read_bytes_into(slot, &mut buf);
+        buf
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum ColumnStore {
-    Integer(Vec<i64>),
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
     Real(Vec<f64>),
-    Text {
-        arena: Vec<u8>,
-        spans: Vec<TextSpan>,
-    },
-    Blob {
-        arena: Vec<u8>,
-        spans: Vec<TextSpan>,
-    },
+    Text(TextArena),
+    Blob(TextArena),
 }
 
 impl ColumnStore {
     pub fn new(kind: ColumnKind) -> ColumnStore {
         match kind {
-            ColumnKind::Integer => ColumnStore::Integer(Vec::new()),
+            ColumnKind::Integer => ColumnStore::Int32(Vec::new()),
             ColumnKind::Real => ColumnStore::Real(Vec::new()),
-            ColumnKind::Text => ColumnStore::Text {
-                arena: Vec::new(),
-                spans: Vec::new(),
-            },
-            ColumnKind::Blob => ColumnStore::Blob {
-                arena: Vec::new(),
-                spans: Vec::new(),
-            },
+            ColumnKind::Text => ColumnStore::Text(TextArena::new()),
+            ColumnKind::Blob => ColumnStore::Blob(TextArena::new()),
         }
     }
 
     pub fn kind(&self) -> ColumnKind {
         match self {
-            ColumnStore::Integer(_) => ColumnKind::Integer,
+            ColumnStore::Int32(_) | ColumnStore::Int64(_) => ColumnKind::Integer,
             ColumnStore::Real(_) => ColumnKind::Real,
-            ColumnStore::Text { .. } => ColumnKind::Text,
-            ColumnStore::Blob { .. } => ColumnKind::Blob,
+            ColumnStore::Text(_) => ColumnKind::Text,
+            ColumnStore::Blob(_) => ColumnKind::Blob,
         }
     }
 
     pub fn push_default(&mut self) {
         match self {
-            ColumnStore::Integer(v) => v.push(0),
+            ColumnStore::Int32(v) => v.push(0),
+            ColumnStore::Int64(v) => v.push(0),
             ColumnStore::Real(v) => v.push(0.0),
-            ColumnStore::Text { spans, .. } => spans.push(TextSpan { off: 0, len: 0 }),
-            ColumnStore::Blob { spans, .. } => spans.push(TextSpan { off: 0, len: 0 }),
+            ColumnStore::Text(a) | ColumnStore::Blob(a) => a.push_empty(),
         }
     }
 
+    #[inline]
+    pub fn get_int(&self, slot: usize) -> i64 {
+        match self {
+            ColumnStore::Int32(v) => v[slot] as i64,
+            ColumnStore::Int64(v) => v[slot],
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub fn set_int(&mut self, slot: usize, val: i64) {
-        if let ColumnStore::Integer(v) = self {
-            v[slot] = val;
+        match self {
+            ColumnStore::Int32(v) => {
+                if val >= (i32::MIN as i64) && val <= (i32::MAX as i64) {
+                    v[slot] = val as i32;
+                } else {
+                    let mut v64 = Vec::with_capacity(v.len());
+                    let mut i = 0;
+                    while i < v.len() {
+                        v64.push(v[i] as i64);
+                        i += 1;
+                    }
+                    v64[slot] = val;
+                    *self = ColumnStore::Int64(v64);
+                }
+            }
+            ColumnStore::Int64(v) => {
+                v[slot] = val;
+            }
+            _ => {}
         }
     }
 
@@ -83,62 +428,53 @@ impl ColumnStore {
         }
     }
 
+    #[inline]
     pub fn set_text(&mut self, slot: usize, s: &str) {
-        if let ColumnStore::Text { arena, spans } = self {
-            let bytes = s.as_bytes();
-            let cur = spans[slot];
-            // Reuse existing span in place if new text fits
-            if bytes.len() <= cur.len as usize && cur.len > 0 {
-                let start = cur.off as usize;
-                arena[start..start + bytes.len()].copy_from_slice(bytes);
-                spans[slot] = TextSpan {
-                    off: cur.off,
-                    len: bytes.len() as u32,
-                };
-            } else {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(bytes);
-                spans[slot] = TextSpan {
-                    off,
-                    len: bytes.len() as u32,
-                };
-            }
+        if let ColumnStore::Text(a) = self {
+            a.set_bytes(slot, s.as_bytes());
         }
     }
 
+    #[inline]
     pub fn set_blob(&mut self, slot: usize, bytes: &[u8]) {
-        if let ColumnStore::Blob { arena, spans } = self {
-            let off = arena.len() as u32;
-            arena.extend_from_slice(bytes);
-            spans[slot] = TextSpan {
-                off,
-                len: bytes.len() as u32,
-            };
+        if let ColumnStore::Blob(a) = self {
+            a.set_bytes(slot, bytes);
         }
     }
 
-    pub fn get_text(&self, slot: usize) -> &str {
-        if let ColumnStore::Text { arena, spans } = self {
-            let sp = spans[slot];
-            let start = sp.off as usize;
-            let end = start + sp.len as usize;
-            match std::str::from_utf8(&arena[start..end]) {
-                Ok(s) => s,
-                Err(_) => "",
-            }
+    #[inline]
+    pub fn get_text_string(&self, slot: usize) -> String {
+        if let ColumnStore::Text(a) = self {
+            a.get_string(slot)
         } else {
-            ""
+            String::new()
         }
     }
 
-    pub fn get_blob(&self, slot: usize) -> &[u8] {
-        if let ColumnStore::Blob { arena, spans } = self {
-            let sp = spans[slot];
-            let start = sp.off as usize;
-            let end = start + sp.len as usize;
-            &arena[start..end]
+    #[inline]
+    pub fn read_text_bytes_into(&self, slot: usize, out: &mut Vec<u8>) {
+        if let ColumnStore::Text(a) = self {
+            a.read_bytes_into(slot, out);
         } else {
-            &[]
+            out.clear();
+        }
+    }
+
+    #[inline]
+    pub fn get_blob_vec(&self, slot: usize) -> Vec<u8> {
+        if let ColumnStore::Blob(a) = self {
+            a.get_vec(slot)
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[inline]
+    pub fn read_blob_bytes_into(&self, slot: usize, out: &mut Vec<u8>) {
+        if let ColumnStore::Blob(a) = self {
+            a.read_bytes_into(slot, out);
+        } else {
+            out.clear();
         }
     }
 }
@@ -146,11 +482,11 @@ impl ColumnStore {
 #[derive(Debug, Clone)]
 pub struct TableStore {
     pub columns: Vec<ColumnStore>,
-    pub nulls: Vec<Vec<u8>>,
+    pub nulls: Vec<Option<Vec<u64>>>,
     pub pk_col: Option<usize>,
     pub pk_index: BPlusTree,
     pub alive: Vec<u8>,
-    pub slot_pk: Vec<i64>,
+    pub implicit_pk: Vec<i64>,
     pub free_slots: Vec<u32>,
     pub live_count: usize,
     pub next_auto_pk: i64,
@@ -163,7 +499,7 @@ impl TableStore {
         let mut i = 0;
         while i < kinds.len() {
             columns.push(ColumnStore::new(kinds[i]));
-            nulls.push(Vec::new());
+            nulls.push(None);
             i += 1;
         }
         TableStore {
@@ -172,23 +508,64 @@ impl TableStore {
             pk_col,
             pk_index: BPlusTree::new(),
             alive: Vec::new(),
-            slot_pk: Vec::new(),
+            implicit_pk: Vec::new(),
             free_slots: Vec::new(),
             live_count: 0,
             next_auto_pk: 1,
         }
     }
 
+    #[inline]
     pub fn slot_count(&self) -> usize {
         self.alive.len()
     }
 
-    pub fn is_null(&self, col: usize, slot: usize) -> bool {
-        self.nulls[col][slot] != 0
+    #[inline]
+    pub fn get_pk(&self, slot: usize) -> i64 {
+        match self.pk_col {
+            Some(c) => self.columns[c].get_int(slot),
+            None => self.implicit_pk[slot],
+        }
     }
 
+    #[inline]
+    pub fn has_nulls(&self, col: usize) -> bool {
+        self.nulls[col].is_some()
+    }
+
+    #[inline]
+    pub fn is_null(&self, col: usize, slot: usize) -> bool {
+        match &self.nulls[col] {
+            None => false,
+            Some(bits) => {
+                let w = slot >> 6;
+                w < bits.len() && ((bits[w] >> (slot & 63)) & 1) != 0
+            }
+        }
+    }
+
+    #[inline]
     pub fn set_null(&mut self, col: usize, slot: usize, is_null: bool) {
-        self.nulls[col][slot] = if is_null { 1 } else { 0 };
+        if !is_null {
+            if let Some(ref mut bits) = self.nulls[col] {
+                let w = slot >> 6;
+                if w < bits.len() {
+                    bits[w] &= !(1u64 << (slot & 63));
+                }
+            }
+            return;
+        }
+        let w = slot >> 6;
+        if self.nulls[col].is_none() {
+            let words = ((self.alive.len() + 63) >> 6).max(w + 1);
+            self.nulls[col] = Some(vec![0u64; words]);
+        }
+        if let Some(ref mut bits) = self.nulls[col] {
+            if w >= bits.len() {
+                bits.resize(w + 1, 0u64);
+            }
+            bits[w] |= 1u64 << (slot & 63);
+        }
     }
 
     pub fn add_column(&mut self, kind: ColumnKind) {
@@ -200,7 +577,17 @@ impl TableStore {
             i += 1;
         }
         self.columns.push(col);
-        self.nulls.push(vec![1u8; n]);
+        if n > 0 {
+            let words = (n + 63) >> 6;
+            let mut bits = vec![u64::MAX; words];
+            let rem = n & 63;
+            if rem != 0 {
+                bits[words - 1] = (1u64 << rem) - 1;
+            }
+            self.nulls.push(Some(bits));
+        } else {
+            self.nulls.push(None);
+        }
     }
 
     pub fn alloc_slot(&mut self, pk: i64) -> Result<u32, String> {
@@ -210,21 +597,35 @@ impl TableStore {
         let slot = if let Some(s) = self.free_slots.pop() {
             let idx = s as usize;
             self.alive[idx] = 1;
-            self.slot_pk[idx] = pk;
+            if self.pk_col.is_none() {
+                self.implicit_pk[idx] = pk;
+            }
             let mut c = 0;
             while c < self.nulls.len() {
-                self.nulls[c][idx] = 0;
+                if let Some(ref mut bits) = self.nulls[c] {
+                    let w = idx >> 6;
+                    if w < bits.len() {
+                        bits[w] &= !(1u64 << (idx & 63));
+                    }
+                }
                 c += 1;
             }
             s
         } else {
             let s = self.alive.len() as u32;
             self.alive.push(1);
-            self.slot_pk.push(pk);
+            if self.pk_col.is_none() {
+                self.implicit_pk.push(pk);
+            }
             let mut c = 0;
             while c < self.columns.len() {
                 self.columns[c].push_default();
-                self.nulls[c].push(0);
+                if let Some(ref mut bits) = self.nulls[c] {
+                    let w = (s as usize) >> 6;
+                    if w >= bits.len() {
+                        bits.push(0u64);
+                    }
+                }
                 c += 1;
             }
             s
@@ -253,7 +654,7 @@ impl TableStore {
         if idx >= self.alive.len() || self.alive[idx] == 0 {
             return false;
         }
-        let pk = self.slot_pk[idx];
+        let pk = self.get_pk(idx);
         self.alive[idx] = 0;
         self.free_slots.push(slot);
         self.live_count -= 1;
@@ -261,31 +662,91 @@ impl TableStore {
         true
     }
 
+    pub fn delete_slot_defer_free(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if idx >= self.alive.len() || self.alive[idx] == 0 {
+            return false;
+        }
+        let pk = self.get_pk(idx);
+        self.alive[idx] = 0;
+        self.live_count -= 1;
+        self.pk_index.remove(pk);
+        true
+    }
+
+    pub fn delete_by_pk_defer_free(&mut self, pk: i64) -> Option<u32> {
+        let slot = self.pk_index.remove(pk)?;
+        let idx = slot as usize;
+        if self.alive[idx] != 0 {
+            self.alive[idx] = 0;
+            self.live_count -= 1;
+        }
+        Some(slot)
+    }
+
+    pub fn release_deleted_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if idx < self.alive.len() && self.alive[idx] == 0 {
+            self.free_slots.push(slot);
+        }
+    }
+
+    pub fn restore_deferred_slot(&mut self, slot: u32, pk: i64) {
+        let idx = slot as usize;
+        if idx < self.alive.len() && self.alive[idx] == 0 {
+            self.alive[idx] = 1;
+            self.live_count += 1;
+            self.pk_index.insert(pk, slot);
+        }
+    }
+
     /// Rebuilds the B+tree from live slots after a massive bulk delete.
     pub fn rebuild_index(&mut self) {
-        let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(self.live_count);
         let n = self.alive.len();
+        let mut sorted = true;
+        let mut has_prev = false;
+        let mut prev_pk: i64 = 0;
         let mut i = 0;
         while i < n {
             if self.alive[i] != 0 {
-                pairs.push((self.slot_pk[i], i as u32));
+                let pk = self.get_pk(i);
+                if has_prev && pk <= prev_pk {
+                    sorted = false;
+                    break;
+                }
+                prev_pk = pk;
+                has_prev = true;
             }
             i += 1;
+        }
+        if sorted {
+            self.pk_index.clear();
+            let mut j = 0;
+            while j < n {
+                if self.alive[j] != 0 {
+                    self.pk_index.insert(self.get_pk(j), j as u32);
+                }
+                j += 1;
+            }
+            return;
+        }
+        let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(self.live_count);
+        let mut j = 0;
+        while j < n {
+            if self.alive[j] != 0 {
+                pairs.push((self.get_pk(j), j as u32));
+            }
+            j += 1;
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         self.pk_index.rebuild_from_sorted(&pairs);
     }
 
-    pub fn int_slice(&self, col: usize) -> Option<&[i64]> {
+    #[inline]
+    pub fn int_slice(&self, col: usize) -> Option<IntSlice<'_>> {
         match &self.columns[col] {
-            ColumnStore::Integer(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    pub fn int_slice_mut(&mut self, col: usize) -> Option<&mut [i64]> {
-        match &mut self.columns[col] {
-            ColumnStore::Integer(v) => Some(v.as_mut_slice()),
+            ColumnStore::Int32(v) => Some(IntSlice::I32(v.as_slice())),
+            ColumnStore::Int64(v) => Some(IntSlice::I64(v.as_slice())),
             _ => None,
         }
     }

@@ -16,17 +16,28 @@ use crate::wal_codec;
 use btree::ColumnStore;
 
 const WAL_AUTO_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const UNDO_CHUNK_SHIFT: usize = 16; // 65536 u64 entries = 512 KiB (direct OS mmap, avoids small-segment THP!)
+pub(crate) const UNDO_CHUNK_SIZE: usize = 1 << UNDO_CHUNK_SHIFT;
+pub(crate) const UNDO_CHUNK_MASK: usize = UNDO_CHUNK_SIZE - 1;
+pub(crate) const UNDO_TAG_UPD_I32: u64 = 1;
+pub(crate) const UNDO_TAG_DEL_SLOT: u64 = 2;
+pub(crate) const UNDO_TAG_EXT: u64 = 3;
+pub(crate) const UNDO_TAG_DEL_SLOT2: u64 = 4;
 
 pub struct Database {
     pub db_path: Option<String>,
     pub tables: Vec<Option<Table>>,
+    pub(crate) free_table_slots: Vec<usize>,
     pub table_names: HashMap<String, usize>,
     pub index_names: HashMap<String, (usize, String)>,
     pub pager: Pager,
     pub wal: Wal,
     pub in_txn: bool,
     pub(crate) implicit_txn: bool,
-    pub(crate) undo_log: Vec<UndoEntry>,
+    pub(crate) undo_chunks: Vec<Vec<u64>>,
+    pub(crate) undo_len: usize,
+    pub(crate) undo_ext: Vec<UndoEntry>,
+    pub(crate) undo_rows: Vec<Row>,
     pub(crate) savepoints: Vec<(String, usize)>,
     pub last_changes: usize,
     pub last_insert_rowid: i64,
@@ -39,13 +50,17 @@ impl Database {
         Database {
             db_path: None,
             tables: Vec::new(),
+            free_table_slots: Vec::new(),
             table_names: HashMap::new(),
             index_names: HashMap::new(),
-            pager: Pager::open_memory(1024),
+            pager: Pager::open_memory(16),
             wal: Wal::open_memory(),
             in_txn: false,
             implicit_txn: false,
-            undo_log: Vec::new(),
+            undo_chunks: Vec::new(),
+            undo_len: 0,
+            undo_ext: Vec::new(),
+            undo_rows: Vec::new(),
             savepoints: Vec::new(),
             last_changes: 0,
             last_insert_rowid: 0,
@@ -55,9 +70,7 @@ impl Database {
     }
 
     pub fn open_file(path: &str, mode: DurabilityMode) -> Result<Database, String> {
-        let snap_records = Wal::read_records_from_path(path)
-            .map_err(|e| format!("failed to read db snapshot {}: {:?}", path, e))?;
-        let pager = Pager::open_memory(4096);
+        let pager = Pager::open_memory(16);
         let mut wal = Wal::open_file(path, mode)
             .map_err(|e| format!("failed to open wal file {}: {:?}", path, e))?;
         let records = wal
@@ -66,24 +79,35 @@ impl Database {
         let mut db = Database {
             db_path: Some(path.to_string()),
             tables: Vec::new(),
+            free_table_slots: Vec::new(),
             table_names: HashMap::new(),
             index_names: HashMap::new(),
             pager,
             wal,
             in_txn: false,
             implicit_txn: false,
-            undo_log: Vec::new(),
+            undo_chunks: Vec::new(),
+            undo_len: 0,
+            undo_ext: Vec::new(),
+            undo_rows: Vec::new(),
             savepoints: Vec::new(),
             last_changes: 0,
             last_insert_rowid: 0,
             replaying: false,
             wal_scratch: Vec::with_capacity(256),
         };
-        if !snap_records.is_empty() {
-            db.replaying = true;
-            let res = wal_codec::replay_wal_records(&mut db, &snap_records);
-            db.replaying = false;
-            res?;
+        db.replaying = true;
+        let loaded_rdb2 = wal_codec::load_rdb2_snapshot(&mut db, path);
+        db.replaying = false;
+        if !loaded_rdb2? {
+            let snap_records = Wal::read_records_from_path(path)
+                .map_err(|e| format!("failed to read db snapshot {}: {:?}", path, e))?;
+            if !snap_records.is_empty() {
+                db.replaying = true;
+                let res = wal_codec::replay_wal_records(&mut db, &snap_records);
+                db.replaying = false;
+                res?;
+            }
         }
         if !records.is_empty() {
             db.replaying = true;
@@ -106,6 +130,229 @@ impl Database {
 
     pub fn checkpoint(&mut self) -> Result<(), String> {
         wal_codec::checkpoint_database(self)
+    }
+
+    #[inline]
+    pub(crate) fn push_undo_u64(&mut self, word: u64) {
+        let ci = self.undo_len >> UNDO_CHUNK_SHIFT;
+        if ci >= self.undo_chunks.len() {
+            self.undo_chunks.push(Vec::with_capacity(UNDO_CHUNK_SIZE));
+        }
+        self.undo_chunks[ci].push(word);
+        self.undo_len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn pop_undo_u64(&mut self) -> Option<u64> {
+        if self.undo_len == 0 {
+            return None;
+        }
+        self.undo_len -= 1;
+        let ci = self.undo_len >> UNDO_CHUNK_SHIFT;
+        self.undo_chunks[ci].pop()
+    }
+
+    pub(crate) fn truncate_undo_log(&mut self, target_len: usize) {
+        while self.undo_len > target_len {
+            let _ = self.pop_undo_u64();
+        }
+    }
+
+    #[inline]
+    fn push_undo_ext(&mut self, entry: UndoEntry) {
+        let idx = self.undo_ext.len() as u64;
+        self.undo_ext.push(entry);
+        self.push_undo_u64((idx << 3) | UNDO_TAG_EXT);
+    }
+
+    #[inline]
+    pub(crate) fn push_undo_insert(&mut self, table_idx: usize, pk: i64, allow_coalesce: bool) {
+        let tidx = table_idx as u32;
+        if allow_coalesce && self.undo_len > 0 {
+            let min_pos = match self.savepoints.last() {
+                Some(sp) => sp.1,
+                None => 0,
+            };
+            if self.undo_len > min_pos {
+                let last_idx = self.undo_len - 1;
+                let last_word = self.undo_chunks[last_idx >> UNDO_CHUNK_SHIFT][last_idx & UNDO_CHUNK_MASK];
+                if (last_word & 7) == UNDO_TAG_EXT {
+                    let eidx = (last_word >> 3) as usize;
+                    match self.undo_ext[eidx] {
+                        UndoEntry::Insert { table_idx: t, pk: prev } if t == tidx && prev.checked_add(1) == Some(pk) => {
+                            self.undo_ext[eidx] = UndoEntry::InsertRange { table_idx: t, first_pk: prev, count: 2 };
+                            return;
+                        }
+                        UndoEntry::InsertRange { table_idx: t, first_pk, count } if t == tidx && count < u32::MAX && first_pk.checked_add(count as i64) == Some(pk) => {
+                            self.undo_ext[eidx] = UndoEntry::InsertRange { table_idx: t, first_pk, count: count + 1 };
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.push_undo_ext(UndoEntry::Insert { table_idx: tidx, pk });
+    }
+
+    #[inline]
+    pub(crate) fn push_undo_update_int(&mut self, table_idx: usize, slot: usize, col: usize, old_val: i64) {
+        if table_idx < 16 && col < 32 && slot < (1 << 20) && old_val >= (i32::MIN as i64) && old_val <= (i32::MAX as i64) {
+            let lo = ((table_idx as u64) << 28) | ((col as u64) << 23) | ((slot as u64) << 3) | UNDO_TAG_UPD_I32;
+            let hi = ((old_val as i32) as u32) as u64;
+            self.push_undo_u64((hi << 32) | lo);
+        } else {
+            self.push_undo_ext(UndoEntry::UpdateInt {
+                table_idx: table_idx as u32,
+                slot: slot as u32,
+                col: col as u32,
+                old_val,
+            });
+        }
+    }
+
+    pub(crate) fn push_undo_update_row(&mut self, table_idx: usize, slot: usize, old_row: Row) {
+        let row_idx = self.undo_rows.len() as u32;
+        self.undo_rows.push(old_row);
+        self.push_undo_ext(UndoEntry::UpdateRow {
+            table_idx: table_idx as u32,
+            slot: slot as u32,
+            row_idx,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn push_undo_delete_slot(&mut self, table_idx: usize, slot: u32, pk: i64) {
+        if table_idx < 16 && slot < (1 << 28) && self.undo_len > 0 {
+            let min_pos = match self.savepoints.last() {
+                Some(sp) => sp.1,
+                None => 0,
+            };
+            if self.undo_len > min_pos {
+                let last_idx = self.undo_len - 1;
+                let ci = last_idx >> UNDO_CHUNK_SHIFT;
+                let oi = last_idx & UNDO_CHUNK_MASK;
+                let last_word = self.undo_chunks[ci][oi];
+                if (last_word & 7) == UNDO_TAG_DEL_SLOT {
+                    let prev_tidx = (last_word >> 32) as usize;
+                    let prev_slot = ((last_word & 0xFFFF_FFFF) >> 3) as u32;
+                    if prev_tidx == table_idx && prev_slot < (1 << 28) {
+                        // Layout: [63..60: tidx (4b)] [59..32: slot2 (28b)] [31..4: slot1 (28b)] [2..0: tag=4]
+                        // Wait: 3 + 28 + 28 + 4 = 63 bits -> fits in u64 with 1 bit to spare!
+                        let packed = ((table_idx as u64) << 59)
+                            | ((slot as u64) << 31)
+                            | ((prev_slot as u64) << 3)
+                            | UNDO_TAG_DEL_SLOT2;
+                        self.undo_chunks[ci][oi] = packed;
+                        return;
+                    }
+                }
+            }
+        }
+        if slot < (1 << 29) {
+            let word = ((table_idx as u64) << 32) | ((slot as u64) << 3) | UNDO_TAG_DEL_SLOT;
+            self.push_undo_u64(word);
+        } else {
+            self.push_undo_ext(UndoEntry::DeleteSlot {
+                table_idx: table_idx as u32,
+                slot,
+                pk,
+            });
+        }
+    }
+
+    pub(crate) fn push_undo_delete_row(&mut self, table_idx: usize, pk: i64, old_row: Row) {
+        let row_idx = self.undo_rows.len() as u32;
+        self.undo_rows.push(old_row);
+        self.push_undo_ext(UndoEntry::DeleteRow {
+            table_idx: table_idx as u32,
+            pk,
+            row_idx,
+        });
+    }
+
+    pub(crate) fn commit_undo_log(&mut self) {
+        let mut ci = 0;
+        while ci < self.undo_chunks.len() {
+            let mut j = 0;
+            let len = self.undo_chunks[ci].len();
+            while j < len {
+                let word = self.undo_chunks[ci][j];
+                let tag = word & 7;
+                if tag == UNDO_TAG_DEL_SLOT {
+                    let tidx = (word >> 32) as usize;
+                    let slot = ((word & 0xFFFF_FFFF) >> 3) as u32;
+                    if let Some(Some(ref mut table)) = self.tables.get_mut(tidx) {
+                        if table.store.live_count > 0 {
+                            table.store.free_slots.push(slot);
+                        }
+                    }
+                } else if tag == UNDO_TAG_DEL_SLOT2 {
+                    let tidx = ((word >> 59) & 15) as usize;
+                    let slot1 = ((word >> 3) & 0x0FFF_FFFF) as u32;
+                    let slot2 = ((word >> 31) & 0x0FFF_FFFF) as u32;
+                    if let Some(Some(ref mut table)) = self.tables.get_mut(tidx) {
+                        if table.store.live_count > 0 {
+                            table.store.free_slots.push(slot1);
+                            table.store.free_slots.push(slot2);
+                        }
+                    }
+                } else if tag == UNDO_TAG_EXT {
+                    let eidx = (word >> 3) as usize;
+                    if let UndoEntry::DeleteSlot { table_idx, slot, .. } = self.undo_ext[eidx] {
+                        if let Some(Some(ref mut table)) = self.tables.get_mut(table_idx as usize) {
+                            if table.store.live_count > 0 {
+                                table.store.free_slots.push(slot);
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+            ci += 1;
+        }
+        let mut t = 0;
+        while t < self.tables.len() {
+            if let Some(ref mut table) = self.tables[t] {
+                if table.store.live_count == 0 && table.store.slot_count() > 256 {
+                    let next_pk = table.store.next_auto_pk;
+                    let mut kinds = Vec::with_capacity(table.schema.columns.len());
+                    let mut c = 0;
+                    while c < table.schema.columns.len() {
+                        kinds.push(match table.schema.columns[c].data_type {
+                            sql_parser::DataType::Integer => btree::ColumnKind::Integer,
+                            sql_parser::DataType::Real => btree::ColumnKind::Real,
+                            sql_parser::DataType::Text => btree::ColumnKind::Text,
+                            sql_parser::DataType::Blob => btree::ColumnKind::Blob,
+                        });
+                        c += 1;
+                    }
+                    table.store = btree::TableStore::new(&kinds, table.schema.pk_col);
+                    table.store.next_auto_pk = next_pk;
+                }
+            }
+            t += 1;
+        }
+        self.clear_undo_log();
+    }
+
+    pub(crate) fn clear_undo_log(&mut self) {
+        let released = !self.undo_chunks.is_empty() || self.undo_ext.capacity() > 128 || self.undo_rows.capacity() > 128;
+        self.undo_chunks = Vec::new();
+        self.undo_len = 0;
+        if self.undo_ext.capacity() > 128 {
+            self.undo_ext = Vec::new();
+        } else {
+            self.undo_ext.clear();
+        }
+        if self.undo_rows.capacity() > 128 {
+            self.undo_rows = Vec::new();
+        } else {
+            self.undo_rows.clear();
+        }
+        if released {
+            std::alloc::release_kept();
+        }
     }
 
     pub fn exec(&mut self, sql: &str) -> Result<QueryResult, String> {
@@ -200,14 +447,14 @@ impl Database {
             Plan::Begin => {
                 self.in_txn = true;
                 self.implicit_txn = false;
-                self.undo_log.clear();
+                self.clear_undo_log();
                 self.savepoints.clear();
                 Ok(QueryResult::Ok)
             }
             Plan::Commit => {
                 self.in_txn = false;
                 self.implicit_txn = false;
-                self.undo_log.clear();
+                self.commit_undo_log();
                 self.savepoints.clear();
                 self.commit_wal_and_maybe_checkpoint()?;
                 Ok(QueryResult::Ok)
@@ -273,12 +520,10 @@ impl Database {
                     if let Some(slot) = table.store.pk_index.get(pk) {
                         let s = slot as usize;
                         if table.store.alive[s] != 0 {
-                            if let Some(slice) = table.store.int_slice_mut(*target_col) {
-                                let old = slice[s];
-                                slice[s] = new_val;
-                                if in_txn {
-                                    old_val_for_undo = Some((s, old));
-                                }
+                            let old = table.store.columns[*target_col].get_int(s);
+                            table.store.columns[*target_col].set_int(s, new_val);
+                            if in_txn {
+                                old_val_for_undo = Some((s, old));
                             }
                             1
                         } else {
@@ -289,17 +534,12 @@ impl Database {
                     }
                 };
                 if let Some((s, old_val)) = old_val_for_undo {
-                    self.undo_log.push(UndoEntry::UpdateInt {
-                        table_name: table_name.clone(),
-                        slot: s,
-                        col: *target_col,
-                        old_val,
-                    });
+                    self.push_undo_update_int(*table_idx, s, *target_col, old_val);
                 }
                 if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
-                    let payload = wal_codec::encode_update_int_col(table_name, pk, *target_col, new_val);
+                    wal_codec::encode_update_int_col_into(table_name, pk, *target_col, new_val, &mut self.wal_scratch);
                     self.wal
-                        .append(WalRecordKind::UpdateIntCol, &payload)
+                        .append(WalRecordKind::UpdateIntCol, &self.wal_scratch)
                         .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
                         self.commit_wal_and_maybe_checkpoint()?;
@@ -326,14 +566,65 @@ impl Database {
                 let in_txn = self.in_txn;
                 let log_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
                 let mut undos: Vec<(usize, i64)> = Vec::new();
-                let mut wal_updated_slots: Vec<usize> = Vec::new();
+                let mut wal_updated_bits: Vec<Vec<u64>> = if log_wal {
+                    let nw = (self.table_ref(*table_idx)?.store.alive.len() + 63) >> 6;
+                    let nc = (nw + 511) >> 9;
+                    let mut v = Vec::with_capacity(nc);
+                    let mut ci = 0;
+                    while ci < nc { v.push(vec![0u64; 512]); ci += 1; }
+                    v
+                } else { Vec::new() };
                 let changed = {
                     let table = self.table_mut(*table_idx)?;
                     let n = table.store.alive.len();
                     let mut cnt: usize = 0;
                     if *target_col == *filter_col {
                         let alive = &table.store.alive;
-                        if let ColumnStore::Integer(ref mut slice) = table.store.columns[*target_col] {
+                        let mut overflow_at: Option<usize> = None;
+                        if let ColumnStore::Int32(ref mut slice) = table.store.columns[*target_col] {
+                            let mut i = 0;
+                            while i < n {
+                                if alive[i] != 0 {
+                                    let old = slice[i] as i64;
+                                    if eval_int_cmp(old, *filter_op, rhs) {
+                                        let nv = match update_op {
+                                            BulkIntUpdateOp::Set(_) => op_val,
+                                            BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
+                                            BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
+                                        };
+                                        if nv < (i32::MIN as i64) || nv > (i32::MAX as i64) {
+                                            overflow_at = Some(i);
+                                            break;
+                                        }
+                                        slice[i] = nv as i32;
+                                        if in_txn { undos.push((i, old)); }
+                                        if log_wal { let w = i >> 6; wal_updated_bits[w >> 9][w & 511] |= 1u64 << (i & 63); }
+                                        cnt += 1;
+                                    }
+                                }
+                                i += 1;
+                            }
+                        }
+                        if let Some(start_i) = overflow_at {
+                            let mut i = start_i;
+                            while i < n {
+                                if alive[i] != 0 {
+                                    let old = table.store.columns[*target_col].get_int(i);
+                                    if eval_int_cmp(old, *filter_op, rhs) {
+                                        let nv = match update_op {
+                                            BulkIntUpdateOp::Set(_) => op_val,
+                                            BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
+                                            BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
+                                        };
+                                        table.store.columns[*target_col].set_int(i, nv);
+                                        if in_txn { undos.push((i, old)); }
+                                        if log_wal { let w = i >> 6; wal_updated_bits[w >> 9][w & 511] |= 1u64 << (i & 63); }
+                                        cnt += 1;
+                                    }
+                                }
+                                i += 1;
+                            }
+                        } else if let ColumnStore::Int64(ref mut slice) = table.store.columns[*target_col] {
                             let mut i = 0;
                             while i < n {
                                 if alive[i] != 0 && eval_int_cmp(slice[i], *filter_op, rhs) {
@@ -344,50 +635,40 @@ impl Database {
                                         BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
                                     };
                                     slice[i] = nv;
-                                    if in_txn {
-                                        undos.push((i, old));
-                                    }
-                                    if log_wal {
-                                        wal_updated_slots.push(i);
-                                    }
+                                    if in_txn { undos.push((i, old)); }
+                                    if log_wal { let w = i >> 6; wal_updated_bits[w >> 9][w & 511] |= 1u64 << (i & 63); }
                                     cnt += 1;
                                 }
                                 i += 1;
                             }
                         }
                     } else {
-                        let mut matching: Vec<usize> = Vec::new();
+                        let mut matching: Vec<u32> = Vec::new();
                         {
                             let alive = &table.store.alive;
                             let fslice = table.store.int_slice(*filter_col).unwrap();
                             let mut i = 0;
                             while i < n {
-                                if alive[i] != 0 && eval_int_cmp(fslice[i], *filter_op, rhs) {
-                                    matching.push(i);
+                                if alive[i] != 0 && eval_int_cmp(fslice.get(i), *filter_op, rhs) {
+                                    matching.push(i as u32);
                                 }
                                 i += 1;
                             }
                         }
-                        if let ColumnStore::Integer(ref mut slice) = table.store.columns[*target_col] {
-                            let mut j = 0;
-                            while j < matching.len() {
-                                let idx = matching[j];
-                                let old = slice[idx];
-                                let nv = match update_op {
-                                    BulkIntUpdateOp::Set(_) => op_val,
-                                    BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
-                                    BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
-                                };
-                                slice[idx] = nv;
-                                if in_txn {
-                                    undos.push((idx, old));
-                                }
-                                if log_wal {
-                                    wal_updated_slots.push(idx);
-                                }
-                                cnt += 1;
-                                j += 1;
-                            }
+                        let mut j = 0;
+                        while j < matching.len() {
+                            let idx = matching[j] as usize;
+                            let old = table.store.columns[*target_col].get_int(idx);
+                            let nv = match update_op {
+                                BulkIntUpdateOp::Set(_) => op_val,
+                                BulkIntUpdateOp::AddSelf(_) => old.wrapping_add(op_val),
+                                BulkIntUpdateOp::SubSelf(_) => old.wrapping_sub(op_val),
+                            };
+                            table.store.columns[*target_col].set_int(idx, nv);
+                            if in_txn { undos.push((idx, old)); }
+                            if log_wal { let w = idx >> 6; wal_updated_bits[w >> 9][w & 511] |= 1u64 << (idx & 63); }
+                            cnt += 1;
+                            j += 1;
                         }
                     }
                     cnt
@@ -395,32 +676,53 @@ impl Database {
                 if in_txn {
                     let mut u = 0;
                     while u < undos.len() {
-                        self.undo_log.push(UndoEntry::UpdateInt {
-                            table_name: table_name.clone(),
-                            slot: undos[u].0,
-                            col: *target_col,
-                            old_val: undos[u].1,
-                        });
+                        self.push_undo_update_int(*table_idx, undos[u].0, *target_col, undos[u].1);
                         u += 1;
                     }
                 }
                 if changed > 0 && log_wal {
-                    let pairs: Vec<(i64, i64)> = {
-                        let table = self.table_ref(*table_idx)?;
-                        let islice = table.store.int_slice(*target_col).unwrap();
-                        let mut p = Vec::with_capacity(wal_updated_slots.len());
-                        let mut u = 0;
-                        while u < wal_updated_slots.len() {
-                            let s = wal_updated_slots[u];
-                            p.push((table.store.slot_pk[s], islice[s]));
-                            u += 1;
+                    let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(256);
+                    let mut ci = 0;
+                    while ci < wal_updated_bits.len() {
+                        let mut wi = 0;
+                        while wi < wal_updated_bits[ci].len() {
+                        let w = (ci << 9) + wi;
+                        let mut word = wal_updated_bits[ci][wi];
+                        if word != 0 {
+                            let base = w << 6;
+                            while word != 0 {
+                                let tz = word.trailing_zeros() as usize;
+                                word &= word - 1;
+                                let s = base + tz;
+                                {
+                                    let table = self.table_ref(*table_idx)?;
+                                    let islice = table.store.int_slice(*target_col).unwrap();
+                                    pairs.push((table.store.get_pk(s), islice.get(s)));
+                                }
+                                if pairs.len() == 256 {
+                                    wal_codec::encode_update_int_batch_into(table_name, *target_col, &pairs, &mut self.wal_scratch);
+                                    self.wal
+                                        .append(WalRecordKind::UpdateIntBatch, &self.wal_scratch)
+                                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                                    pairs.clear();
+                                }
+                            }
                         }
-                        p
-                    };
-                    let payload = wal_codec::encode_update_int_batch(table_name, *target_col, &pairs);
-                    self.wal
-                        .append(WalRecordKind::UpdateIntBatch, &payload)
-                        .map_err(|e| format!("wal append error: {:?}", e))?;
+                        wi += 1;
+                        }
+                        ci += 1;
+                    }
+                    if !pairs.is_empty() {
+                        wal_codec::encode_update_int_batch_into(table_name, *target_col, &pairs, &mut self.wal_scratch);
+                        self.wal
+                            .append(WalRecordKind::UpdateIntBatch, &self.wal_scratch)
+                            .map_err(|e| format!("wal append error: {:?}", e))?;
+                    }
+                    if self.wal_scratch.capacity() > 8192 {
+                        self.wal_scratch = Vec::with_capacity(256);
+                    }
+                    drop(pairs);
+                    drop(wal_updated_bits);
                     if !self.in_txn {
                         self.commit_wal_and_maybe_checkpoint()?;
                     }
@@ -527,11 +829,7 @@ impl Database {
                 if in_txn {
                     let mut k = 0;
                     while k < undos.len() {
-                        self.undo_log.push(UndoEntry::UpdateRow {
-                            table_name: table_name.clone(),
-                            slot: undos[k].0,
-                            old_row: undos[k].1.clone(),
-                        });
+                        self.push_undo_update_row(*table_idx, undos[k].0, undos[k].1.clone());
                         k += 1;
                     }
                 }
@@ -541,7 +839,7 @@ impl Database {
                         let s = updates[u].0;
                         let (pk, row) = {
                             let table = self.table_ref(*table_idx)?;
-                            (table.store.slot_pk[s], table.read_full_row(s))
+                            (table.store.get_pk(s), table.read_full_row(s))
                         };
                         let payload = wal_codec::encode_update(table_name, pk, &row);
                         self.wal
@@ -565,30 +863,29 @@ impl Database {
             } => {
                 let pk = pk_src.eval(params)?;
                 let in_txn = self.in_txn;
-                let mut undo_row: Option<Row> = None;
+                let mut deleted_slot: Option<u32> = None;
                 let changed = {
                     let table = self.table_mut(*table_idx)?;
                     if in_txn {
-                        if let Some(slot) = table.store.pk_index.get(pk) {
-                            let s = slot as usize;
-                            if table.store.alive[s] != 0 {
-                                undo_row = Some(table.read_full_row(s));
-                            }
+                        if let Some(slot) = table.store.delete_by_pk_defer_free(pk) {
+                            deleted_slot = Some(slot);
+                            1
+                        } else {
+                            0
                         }
+                    } else if table.store.delete_by_pk(pk).is_some() {
+                        1
+                    } else {
+                        0
                     }
-                    if table.store.delete_by_pk(pk).is_some() { 1 } else { 0 }
                 };
-                if let Some(old_row) = undo_row {
-                    self.undo_log.push(UndoEntry::Delete {
-                        table_name: table_name.clone(),
-                        pk,
-                        old_row,
-                    });
+                if let Some(slot) = deleted_slot {
+                    self.push_undo_delete_slot(*table_idx, slot, pk);
                 }
                 if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
-                    let payload = wal_codec::encode_delete(table_name, pk);
+                    wal_codec::encode_delete_into(table_name, pk, &mut self.wal_scratch);
                     self.wal
-                        .append(WalRecordKind::Delete, &payload)
+                        .append(WalRecordKind::Delete, &self.wal_scratch)
                         .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
                         self.wal
@@ -609,79 +906,118 @@ impl Database {
                 let rhs = rhs_src.eval(params)?;
                 let in_txn = self.in_txn;
                 let log_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
-                let mut undos: Vec<(i64, Row)> = Vec::new();
-                let mut wal_del_pks: Vec<i64> = Vec::new();
+                let n_slots = self.table_ref(*table_idx)?.store.alive.len();
+                let mut dead_bits: Vec<Vec<u64>> = {
+                    let nw = (n_slots + 63) >> 6;
+                    let nc = (nw + 511) >> 9;
+                    let mut v = Vec::with_capacity(nc);
+                    let mut ci = 0;
+                    while ci < nc { v.push(vec![0u64; 512]); ci += 1; }
+                    v
+                };
                 let changed = {
                     let table = self.table_mut(*table_idx)?;
                     let total_live = table.store.live_count;
                     let n = table.store.alive.len();
-                    let mut dead_slots: Vec<u32> = Vec::new();
+                    let mut cnt: usize = 0;
                     {
                         let alive = &table.store.alive;
                         let fslice = table.store.int_slice(*filter_col).unwrap();
                         let mut i = 0;
                         while i < n {
-                            if alive[i] != 0 && eval_int_cmp(fslice[i], *filter_op, rhs) {
-                                dead_slots.push(i as u32);
+                            if alive[i] != 0 && eval_int_cmp(fslice.get(i), *filter_op, rhs) {
+                                { let w = i >> 6; dead_bits[w >> 9][w & 511] |= 1u64 << (i & 63); }
+                                cnt += 1;
                             }
                             i += 1;
                         }
                     }
-                    let cnt = dead_slots.len();
-                    if log_wal {
-                        let mut j = 0;
-                        while j < cnt {
-                            wal_del_pks.push(table.store.slot_pk[dead_slots[j] as usize]);
-                            j += 1;
-                        }
-                    }
-                    if in_txn {
-                        let mut j = 0;
-                        while j < cnt {
-                            let s = dead_slots[j] as usize;
-                            undos.push((table.store.slot_pk[s], table.read_full_row(s)));
-                            j += 1;
-                        }
-                    }
                     // If deleting > 25% of live rows, mark dead in O(N) and rebuild B+tree cleanly
                     if cnt * 4 > total_live && cnt > 64 {
-                        let mut j = 0;
-                        while j < cnt {
-                            let s = dead_slots[j];
-                            table.store.alive[s as usize] = 0;
-                            table.store.free_slots.push(s);
-                            j += 1;
+                        let mut ci = 0;
+                        while ci < dead_bits.len() {
+                            let mut wi = 0;
+                            while wi < dead_bits[ci].len() {
+                            let mut word = dead_bits[ci][wi];
+                            let base = ((ci << 9) + wi) << 6;
+                            while word != 0 {
+                                let tz = word.trailing_zeros() as usize;
+                                word &= word - 1;
+                                let s = base + tz;
+                                table.store.alive[s] = 0;
+                                if !in_txn {
+                                    table.store.free_slots.push(s as u32);
+                                }
+                            }
+                            wi += 1;
+                            }
+                            ci += 1;
                         }
                         table.store.live_count -= cnt;
                         table.store.rebuild_index();
                     } else {
-                        let mut j = 0;
-                        while j < cnt {
-                            table.store.delete_slot(dead_slots[j]);
-                            j += 1;
+                        let mut ci = 0;
+                        while ci < dead_bits.len() {
+                            let mut wi = 0;
+                            while wi < dead_bits[ci].len() {
+                            let mut word = dead_bits[ci][wi];
+                            let base = ((ci << 9) + wi) << 6;
+                            while word != 0 {
+                                let tz = word.trailing_zeros() as usize;
+                                word &= word - 1;
+                                let s = (base + tz) as u32;
+                                if in_txn {
+                                    table.store.delete_slot_defer_free(s);
+                                } else {
+                                    table.store.delete_slot(s);
+                                }
+                            }
+                            wi += 1;
+                            }
+                            ci += 1;
                         }
                     }
                     cnt
                 };
-                if in_txn {
-                    let mut u = 0;
-                    while u < undos.len() {
-                        self.undo_log.push(UndoEntry::Delete {
-                            table_name: table_name.clone(),
-                            pk: undos[u].0,
-                            old_row: undos[u].1.clone(),
-                        });
-                        u += 1;
+                if in_txn && changed > 0 {
+                    let mut ci = 0;
+                    while ci < dead_bits.len() {
+                        let mut wi = 0;
+                        while wi < dead_bits[ci].len() {
+                        let mut word = dead_bits[ci][wi];
+                        let base = ((ci << 9) + wi) << 6;
+                        while word != 0 {
+                            let tz = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let s = base + tz;
+                            let pk = self.table_ref(*table_idx)?.store.get_pk(s);
+                            self.push_undo_delete_slot(*table_idx, s as u32, pk);
+                        }
+                        wi += 1;
+                        }
+                        ci += 1;
                     }
                 }
                 if changed > 0 && log_wal {
-                    let mut d = 0;
-                    while d < wal_del_pks.len() {
-                        let payload = wal_codec::encode_delete(table_name, wal_del_pks[d]);
-                        self.wal
-                            .append(WalRecordKind::Delete, &payload)
-                            .map_err(|e| format!("wal append error: {:?}", e))?;
-                        d += 1;
+                    let mut ci = 0;
+                    while ci < dead_bits.len() {
+                        let mut wi = 0;
+                        while wi < dead_bits[ci].len() {
+                        let mut word = dead_bits[ci][wi];
+                        let base = ((ci << 9) + wi) << 6;
+                        while word != 0 {
+                            let tz = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let s = base + tz;
+                            let pk = self.table_ref(*table_idx)?.store.get_pk(s);
+                            wal_codec::encode_delete_into(table_name, pk, &mut self.wal_scratch);
+                            self.wal
+                                .append(WalRecordKind::Delete, &self.wal_scratch)
+                                .map_err(|e| format!("wal append error: {:?}", e))?;
+                        }
+                        wi += 1;
+                        }
+                        ci += 1;
                     }
                     if !self.in_txn {
                         self.wal
@@ -698,7 +1034,7 @@ impl Database {
                 selection,
             } => {
                 let in_txn = self.in_txn;
-                let mut dead: Vec<(u32, i64, Option<Row>)> = Vec::new();
+                let mut dead: Vec<(u32, i64)> = Vec::new();
                 {
                     let table = self.table_ref(*table_idx)?;
                     let n = table.store.alive.len();
@@ -710,8 +1046,7 @@ impl Database {
                                 None => true,
                             };
                             if pass {
-                                let row = if in_txn { Some(table.read_full_row(i)) } else { None };
-                                dead.push((i as u32, table.store.slot_pk[i], row));
+                                dead.push((i as u32, table.store.get_pk(i)));
                             }
                         }
                         i += 1;
@@ -722,20 +1057,18 @@ impl Database {
                     let table = self.table_mut(*table_idx)?;
                     let mut j = 0;
                     while j < dead.len() {
-                        table.store.delete_slot(dead[j].0);
+                        if in_txn {
+                            table.store.delete_slot_defer_free(dead[j].0);
+                        } else {
+                            table.store.delete_slot(dead[j].0);
+                        }
                         j += 1;
                     }
                 }
                 if in_txn {
                     let mut j = 0;
                     while j < dead.len() {
-                        if let Some(ref r) = dead[j].2 {
-                            self.undo_log.push(UndoEntry::Delete {
-                                table_name: table_name.clone(),
-                                pk: dead[j].1,
-                                old_row: r.clone(),
-                            });
-                        }
+                        self.push_undo_delete_slot(*table_idx, dead[j].0, dead[j].1);
                         j += 1;
                     }
                 }
@@ -816,8 +1149,14 @@ impl Database {
             table.add_composite_unique(idx_name, ucols)?;
             tu += 1;
         }
-        let idx = self.tables.len();
-        self.tables.push(Some(table));
+        let idx = if let Some(slot) = self.free_table_slots.pop() {
+            self.tables[slot] = Some(table);
+            slot
+        } else {
+            let slot = self.tables.len();
+            self.tables.push(Some(table));
+            slot
+        };
         self.table_names.insert(key, idx);
 
         if !self.replaying && self.wal.mode != DurabilityMode::Memory {
@@ -837,7 +1176,20 @@ impl Database {
     fn exec_drop_table(&mut self, d: &DropTableStmt) -> Result<QueryResult, String> {
         let key = d.name.to_ascii_lowercase();
         if let Some(idx) = self.table_names.remove(&key) {
+            let had_rows = match &self.tables[idx] {
+                Some(t) => t.store.slot_count() > 256,
+                None => false,
+            };
             self.tables[idx] = None;
+            if self.table_names.is_empty() {
+                self.tables.clear();
+                self.free_table_slots.clear();
+            } else {
+                self.free_table_slots.push(idx);
+            }
+            if had_rows {
+                std::alloc::release_kept();
+            }
             let mut drop_keys = Vec::new();
             for (k, (tidx, _)) in self.index_names.iter() {
                 if *tidx == idx {
@@ -1068,10 +1420,7 @@ impl Database {
         }
 
         if self.in_txn {
-            self.undo_log.push(UndoEntry::Insert {
-                table_name: table_name.to_string(),
-                pk,
-            });
+            self.push_undo_insert(table_idx, pk, true);
         }
 
         if write_wal {
@@ -1219,5 +1568,4 @@ impl Database {
         }
         Ok(())
     }
-
 }

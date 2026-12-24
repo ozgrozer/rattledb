@@ -74,11 +74,11 @@ fn mode_desc(m: DurabilityMode) -> &'static str {
     }
 }
 
-fn shuffled_ids(rng: &mut Rng) -> Vec<i64> {
+fn shuffled_ids(rng: &mut Rng) -> Vec<i32> {
     let n = NROWS as usize;
     let mut a = Vec::with_capacity(n);
-    let mut i: i64 = 0;
-    while i < NROWS {
+    let mut i: i32 = 0;
+    while (i as i64) < NROWS {
         a.push(i + 1);
         i += 1;
     }
@@ -325,7 +325,7 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
             let t0 = Instant::now();
             let mut i = 0;
             while i < perm.len() {
-                let (cnt, acc) = db.exec_prepared_drain(&stmt, &[ParamVal::Int(perm[i])])?;
+                let (cnt, acc) = db.exec_prepared_drain(&stmt, &[ParamVal::Int(perm[i] as i64)])?;
                 seen += cnt;
                 sink = sink.wrapping_add(acc);
                 i += 1;
@@ -495,7 +495,7 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
             let t0 = Instant::now();
             let mut i = 0;
             while i < n as usize {
-                let id = perm[i];
+                let id = perm[i] as i64;
                 let new_score = (id * 31 + r as i64) % 100_000;
                 db.exec_prepared_params(&stmt, &[ParamVal::Int(new_score), ParamVal::Int(id)])?;
                 i += 1;
@@ -524,7 +524,7 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
             db.exec("BEGIN")?;
             let mut i = 0;
             while i < perm.len() {
-                let id = perm[i];
+                let id = perm[i] as i64;
                 let new_score = (id * 17 + r as i64) % 100_000;
                 db.exec_prepared_params(&stmt, &[ParamVal::Int(new_score), ParamVal::Int(id)])?;
                 i += 1;
@@ -580,7 +580,7 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
             db.exec("BEGIN")?;
             let mut i = 0;
             while i < perm.len() {
-                db.exec_prepared_params(&stmt, &[ParamVal::Int(perm[i])])?;
+                db.exec_prepared_params(&stmt, &[ParamVal::Int(perm[i] as i64)])?;
                 i += 1;
             }
             db.exec("COMMIT")?;

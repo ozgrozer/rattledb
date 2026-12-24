@@ -382,7 +382,7 @@ pub fn exec_insert_ext(
     let mut total_changes: usize = 0;
     let mut ret_rows: Vec<Row> = Vec::new();
     let write_wal = !db.replaying && db.wal.mode != DurabilityMode::Memory;
-    let saved_undo_len = db.undo_log.len();
+    let saved_undo_len = db.undo_len;
     let mut stmt_inserted_pks: Vec<i64> = Vec::new();
     let mut pending_wal: Vec<(WalRecordKind, Vec<u8>)> = Vec::new();
 
@@ -479,7 +479,7 @@ pub fn exec_insert_ext(
                         tmut.store.delete_by_pk(stmt_inserted_pks[rb]);
                         rb += 1;
                     }
-                    db.undo_log.truncate(saved_undo_len);
+                    db.truncate_undo_log(saved_undo_len);
                     return Err(format!(
                         "NOT NULL constraint failed: {}.{}",
                         table_name, cname
@@ -507,7 +507,7 @@ pub fn exec_insert_ext(
                         let (should_update, existing_row, existing_pk) = {
                             let table = db.table_ref(table_idx)?;
                             let erow = table.read_full_row(slot);
-                            let epk = table.store.slot_pk[slot];
+                            let epk = table.store.get_pk(slot);
                             let ok = match selection {
                                 Some(sel_expr) => {
                                     let v = eval_conflict_expr(
@@ -572,11 +572,7 @@ pub fn exec_insert_ext(
                         };
 
                         if db.in_txn {
-                            db.undo_log.push(UndoEntry::UpdateRow {
-                                table_name: table_name.clone(),
-                                slot,
-                                old_row: existing_row,
-                            });
+                            db.push_undo_update_row(table_idx, slot, existing_row);
                         }
                         if write_wal {
                             let payload =
@@ -609,7 +605,7 @@ pub fn exec_insert_ext(
                         table.store.delete_by_pk(stmt_inserted_pks[rb]);
                         rb += 1;
                     }
-                    db.undo_log.truncate(saved_undo_len);
+                    db.truncate_undo_log(saved_undo_len);
                     return Err(e);
                 }
             };
@@ -628,7 +624,7 @@ pub fn exec_insert_ext(
                     table.store.delete_by_pk(stmt_inserted_pks[rb]);
                     rb += 1;
                 }
-                db.undo_log.truncate(saved_undo_len);
+                db.truncate_undo_log(saved_undo_len);
                 return Err(e);
             }
             table.read_full_row(slot)
@@ -636,10 +632,7 @@ pub fn exec_insert_ext(
         stmt_inserted_pks.push(pk);
 
         if db.in_txn {
-            db.undo_log.push(UndoEntry::Insert {
-                table_name: table_name.clone(),
-                pk,
-            });
+            db.push_undo_insert(table_idx, pk, false);
         }
         if write_wal {
             let payload = wal_codec::encode_insert(&table_name, pk, &inserted_row);
@@ -739,7 +732,7 @@ pub fn exec_update_returning(
                 nvs.push(v);
                 a += 1;
             }
-            (orow, nvs, table.store.slot_pk[slot])
+            (orow, nvs, table.store.get_pk(slot))
         };
 
         let updated_row = {
@@ -774,11 +767,7 @@ pub fn exec_update_returning(
         };
 
         if db.in_txn {
-            db.undo_log.push(UndoEntry::UpdateRow {
-                table_name: table_name.clone(),
-                slot,
-                old_row,
-            });
+            db.push_undo_update_row(table_idx, slot, old_row);
         }
         if write_wal {
             let payload = wal_codec::encode_update(&table_name, pk, &updated_row);
@@ -828,7 +817,7 @@ pub fn exec_delete_returning(
                     None => true,
                 };
                 if matched {
-                    out.push((s, table.store.slot_pk[s], table.read_full_row(s)));
+                    out.push((s, table.store.get_pk(s), table.read_full_row(s)));
                 }
             }
             s += 1;
@@ -848,11 +837,7 @@ pub fn exec_delete_returning(
             table.store.delete_by_pk(pk);
         }
         if db.in_txn {
-            db.undo_log.push(UndoEntry::Delete {
-                table_name: table_name.clone(),
-                pk,
-                old_row: old_row.clone(),
-            });
+            db.push_undo_delete_row(table_idx, pk, old_row.clone());
         }
         if write_wal {
             let payload = wal_codec::encode_delete(&table_name, pk);
