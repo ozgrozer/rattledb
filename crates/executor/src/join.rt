@@ -535,7 +535,25 @@ pub fn exec_join_plan(
             let mut o = 0;
             while o < order_by.len() {
                 let ob = &order_by[o];
-                let kv = if let Some(ref e) = ob.expr {
+                let kv = if let Some(Expr::Literal(Literal::Integer(pos))) = &ob.expr {
+                    let pidx = (*pos - 1) as usize;
+                    if *pos >= 1 && pidx < items.len() {
+                        match &items[pidx] {
+                            SelectItem::Column(name) => {
+                                let ci = schema.resolve_col(None, name)?;
+                                current_rows[r][ci].clone()
+                            }
+                            SelectItem::QualifiedColumn { table, column } => {
+                                let ci = schema.resolve_col(Some(table), column)?;
+                                current_rows[r][ci].clone()
+                            }
+                            SelectItem::Expr { expr, .. } => eval_row_value_expr(&schema, &current_rows[r], expr, params)?,
+                            _ => Value::Integer(*pos),
+                        }
+                    } else {
+                        Value::Integer(*pos)
+                    }
+                } else if let Some(ref e) = ob.expr {
                     eval_row_value_expr(&schema, &current_rows[r], e, params)?
                 } else {
                     match schema.resolve_col(ob.table.as_deref(), &ob.column) {

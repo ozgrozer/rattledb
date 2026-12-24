@@ -504,10 +504,12 @@ impl Parser {
             Expr::QualifiedColumn { table, column } if alias.is_none() => {
                 Ok(SelectItem::QualifiedColumn { table, column })
             }
-            Expr::Aggregate { func, table, col } => Ok(SelectItem::Aggregate {
+            Expr::Aggregate { func, table, col, distinct, arg_expr } => Ok(SelectItem::Aggregate {
                 func,
                 table,
                 col,
+                distinct,
+                arg_expr,
                 alias,
                 raw,
             }),
@@ -646,8 +648,19 @@ impl Parser {
             }
         }
 
+        let mut from_subquery: Option<Box<SelectStmt>> = None;
         let (table, table_alias, joins) = if self.eat(&TokenKind::From) {
-            let table = self.expect_ident()?;
+            let table = if self.eat(&TokenKind::LParen) {
+                let sub = match self.parse_select()? {
+                    Statement::Select(ss) => ss,
+                    _ => return Err(ParseError::new(self.current_pos(), "expected SELECT in subquery".to_string())),
+                };
+                self.expect(TokenKind::RParen, "')'")?;
+                from_subquery = Some(Box::new(sub));
+                "__subquery".to_string()
+            } else {
+                self.expect_ident()?
+            };
             let table_alias = self.parse_optional_alias()?;
 
             let mut joins = Vec::new();
@@ -787,6 +800,7 @@ impl Parser {
             items,
             table,
             table_alias,
+            from_subquery,
             joins,
             selection,
             group_by,
@@ -840,22 +854,21 @@ impl Parser {
         &mut self,
         star_func: AggFunc,
         col_func: AggFunc,
-    ) -> Result<(AggFunc, Option<String>, Option<String>), ParseError> {
+    ) -> Result<(AggFunc, Option<String>, Option<String>, bool, Option<Box<Expr>>), ParseError> {
         self.advance(); // function name
         self.expect(TokenKind::LParen, "'('")?;
+        let distinct = self.eat(&TokenKind::Distinct);
         if self.eat(&TokenKind::Star) {
             self.expect(TokenKind::RParen, "')'")?;
-            Ok((star_func, None, None))
+            Ok((star_func, None, None, distinct, None))
         } else {
-            let first = self.expect_ident()?;
-            let (table, col) = if self.eat(&TokenKind::Dot) {
-                let c = self.expect_ident()?;
-                (Some(first), c)
-            } else {
-                (None, first)
-            };
+            let arg = self.parse_expr()?;
             self.expect(TokenKind::RParen, "')'")?;
-            Ok((col_func, table, Some(col)))
+            match arg {
+                Expr::Column(c) => Ok((col_func, None, Some(c), distinct, None)),
+                Expr::QualifiedColumn { table, column } => Ok((col_func, Some(table), Some(column), distinct, None)),
+                other => Ok((col_func, None, None, distinct, Some(Box::new(other)))),
+            }
         }
     }
 

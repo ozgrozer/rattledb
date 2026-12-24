@@ -408,7 +408,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "NULL" => TokenKind::Null,
         "TRUE" => TokenKind::True,
         "FALSE" => TokenKind::False,
-        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" | "SERIAL" => TokenKind::Integer,
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" => TokenKind::Integer,
         "REAL" | "FLOAT" | "DOUBLE" | "NUMERIC" => TokenKind::Real,
         "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "CLOB" => TokenKind::Text,
         "BLOB" => TokenKind::Blob,

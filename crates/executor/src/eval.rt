@@ -507,7 +507,21 @@ pub fn exec_select_plan(
                     let mut o = 0;
                     while o < order_by.len() {
                         let ob = &order_by[o];
-                        let kv = if let Some(ref e) = ob.expr {
+                        let kv = if let Some(Expr::Literal(Literal::Integer(pos))) = &ob.expr {
+                            let pidx = (*pos - 1) as usize;
+                            if *pos >= 1 && pidx < items.len() {
+                                match &items[pidx] {
+                                    SelectItem::Column(name) | SelectItem::QualifiedColumn { column: name, .. } => {
+                                        let ci = table.schema.col_index(name).unwrap();
+                                        table.read_value(ci, slot)
+                                    }
+                                    SelectItem::Expr { expr, .. } => eval_value_expr(table, slot, expr, params)?,
+                                    _ => Value::Integer(*pos),
+                                }
+                            } else {
+                                Value::Integer(*pos)
+                            }
+                        } else if let Some(ref e) = ob.expr {
                             eval_value_expr(table, slot, e, params)?
                         } else {
                             // Check table column first, then SELECT alias

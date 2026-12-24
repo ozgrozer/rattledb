@@ -6,7 +6,7 @@ use sql_parser::{ColumnDef, DataType, DefaultExpr, SelectStmt, Statement};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
 use crate::engine::Database;
 use crate::eval::exec_select_plan;
-use crate::plan::bind_statement;
+use crate::plan::{Plan, bind_statement};
 
 fn format_data_type(dt: &DataType) -> &'static str {
     match dt {
@@ -242,6 +242,73 @@ pub fn exec_sqlite_sequence(
     let mut sel_clone = sel.clone();
     sel_clone.table = "__sqlite_sequence_view".to_string();
     let plan = bind_statement(&vtables, &vnames, Statement::Select(sel_clone))?;
+    exec_select_plan(&vtables, &plan, params)
+}
+
+pub fn exec_select_subquery(
+    db: &mut Database,
+    sel: &SelectStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let sub = sel
+        .from_subquery
+        .as_ref()
+        .ok_or_else(|| "missing subquery".to_string())?;
+    let inner_res = {
+        let plan = bind_statement(&db.tables, &db.table_names, Statement::Select((**sub).clone()))?;
+        match plan {
+            Plan::SelectSqliteMaster(ref s2) => {
+                if s2.table.eq_ignore_ascii_case("sqlite_sequence") {
+                    exec_sqlite_sequence(db, s2, params)?
+                } else {
+                    exec_sqlite_master(db, s2, params)?
+                }
+            }
+            Plan::SelectSubquery(ref s2) => exec_select_subquery(db, s2, params)?,
+            _ => exec_select_plan(&db.tables, &plan, params)?,
+        }
+    };
+    let (cols, rows) = match inner_res {
+        QueryResult::Rows { columns, rows } => (columns, rows),
+        _ => return Err("subquery did not return rows".to_string()),
+    };
+    let mut col_defs = Vec::with_capacity(cols.len());
+    let mut c = 0;
+    while c < cols.len() {
+        let mut dt = DataType::Text;
+        let mut r = 0;
+        while r < rows.len() {
+            match &rows[r][c] {
+                Value::Integer(_) => { dt = DataType::Integer; break; }
+                Value::Real(_) => { dt = DataType::Real; break; }
+                Value::Text(_) => { dt = DataType::Text; break; }
+                Value::Blob(_) => { dt = DataType::Blob; break; }
+                Value::Null => {}
+            }
+            r += 1;
+        }
+        col_defs.push(mk_col(&cols[c], dt));
+        c += 1;
+    }
+    let schema = TableSchema::new("__subquery_view".to_string(), col_defs);
+    let mut vtable = Table::new(schema);
+    let mut r = 0;
+    while r < rows.len() {
+        let slot = vtable.store.alloc_slot((r + 1) as i64)? as usize;
+        let mut ci = 0;
+        while ci < rows[r].len() {
+            vtable.write_value(ci, slot, &rows[r][ci]);
+            ci += 1;
+        }
+        r += 1;
+    }
+    let vtables = vec![Some(vtable)];
+    let mut vnames: HashMap<String, usize> = HashMap::new();
+    vnames.insert("__subquery_view".to_string(), 0);
+    let mut outer = sel.clone();
+    outer.from_subquery = None;
+    outer.table = "__subquery_view".to_string();
+    let plan = bind_statement(&vtables, &vnames, Statement::Select(outer))?;
     exec_select_plan(&vtables, &plan, params)
 }
 

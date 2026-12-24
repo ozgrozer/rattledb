@@ -41,6 +41,8 @@ pub fn hash_key(vals: &[Value]) -> u64 {
 #[derive(Debug, Clone)]
 pub struct AggState {
     pub func: AggFunc,
+    pub distinct: bool,
+    pub seen: Vec<Value>,
     pub count: i64,
     pub sum_i: i64,
     pub sum_f: f64,
@@ -51,8 +53,14 @@ pub struct AggState {
 
 impl AggState {
     pub fn new(func: AggFunc) -> AggState {
+        AggState::new_with_distinct(func, false)
+    }
+
+    pub fn new_with_distinct(func: AggFunc, distinct: bool) -> AggState {
         AggState {
             func,
+            distinct,
+            seen: Vec::new(),
             count: 0,
             sum_i: 0,
             sum_f: 0.0,
@@ -69,6 +77,16 @@ impl AggState {
         }
         if matches!(val, Value::Null) {
             return;
+        }
+        if self.distinct {
+            let mut si = 0;
+            while si < self.seen.len() {
+                if cmp_values(&self.seen[si], val) == std::cmp::Ordering::Equal {
+                    return;
+                }
+                si += 1;
+            }
+            self.seen.push(val.clone());
         }
         self.count += 1;
         match val {
@@ -139,18 +157,26 @@ fn compute_group_agg(
     func: AggFunc,
     table_qual: Option<&str>,
     col_name: Option<&str>,
+    distinct: bool,
+    arg_expr: Option<&Expr>,
+    params: &[ParamVal],
 ) -> Result<Value, String> {
     let col_idx = match col_name {
         Some(c) => Some(schema.resolve_col(table_qual, c)?),
         None => None,
     };
-    let mut st = AggState::new(func);
+    let mut st = AggState::new_with_distinct(func, distinct);
     let mut i = 0;
     while i < indices.len() {
         let row = &rows[indices[i]];
-        match col_idx {
-            Some(ci) => st.update(&row[ci]),
-            None => st.update(&Value::Integer(1)),
+        if let Some(ae) = arg_expr {
+            let v = eval_row_value_expr(schema, row, ae, params)?;
+            st.update(&v);
+        } else {
+            match col_idx {
+                Some(ci) => st.update(&row[ci]),
+                None => st.update(&Value::Integer(1)),
+            }
         }
         i += 1;
     }
@@ -177,13 +203,16 @@ fn eval_having_value_expr(
             }
             Ok(params[*idx].to_value())
         }
-        Expr::Aggregate { func, table, col } => compute_group_agg(
+        Expr::Aggregate { func, table, col, distinct, arg_expr } => compute_group_agg(
             schema,
             rows,
             group_indices,
             *func,
             table.as_deref(),
             col.as_deref(),
+            *distinct,
+            arg_expr.as_deref(),
+            params,
         ),
         Expr::Column(name) => {
             let ci = schema.resolve_col(None, name)?;
@@ -563,7 +592,7 @@ pub fn exec_group_by_rows(
                             row.push(rows[members[0]][ci].clone());
                         }
                     }
-                    SelectItem::Aggregate { func, table, col, .. } => {
+                    SelectItem::Aggregate { func, table, col, distinct, arg_expr, .. } => {
                         let v = compute_group_agg(
                             schema,
                             rows,
@@ -571,6 +600,9 @@ pub fn exec_group_by_rows(
                             *func,
                             table.as_deref(),
                             col.as_deref(),
+                            *distinct,
+                            arg_expr.as_deref(),
+                            params,
                         )?;
                         row.push(v);
                     }
@@ -608,7 +640,14 @@ pub fn exec_group_by_rows(
             let mut o = 0;
             while o < order_by.len() {
                 let ob = &order_by[o];
-                let kv = if let Some(ref e) = ob.expr {
+                let kv = if let Some(Expr::Literal(Literal::Integer(pos))) = &ob.expr {
+                    let pidx = (*pos - 1) as usize;
+                    if *pos >= 1 && pidx < row.len() {
+                        row[pidx].clone()
+                    } else {
+                        Value::Integer(*pos)
+                    }
+                } else if let Some(ref e) = ob.expr {
                     eval_having_value_expr(schema, rows, members, e, params)?
                 } else {
                     let target = ob.column.to_ascii_lowercase();

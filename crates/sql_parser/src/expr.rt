@@ -279,28 +279,28 @@ impl Parser {
                 Ok(e)
             }
             TokenKind::Count if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::CountAll, AggFunc::CountCol)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::CountAll, AggFunc::CountCol)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Sum if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::Sum, AggFunc::Sum)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::Sum, AggFunc::Sum)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Avg if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::Avg, AggFunc::Avg)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::Avg, AggFunc::Avg)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Min if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::Min, AggFunc::Min)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::Min, AggFunc::Min)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Max if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::Max, AggFunc::Max)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::Max, AggFunc::Max)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Total if *self.peek_next() == TokenKind::LParen => {
-                let (func, table, col) = self.parse_agg_args(AggFunc::Total, AggFunc::Total)?;
-                Ok(Expr::Aggregate { func, table, col })
+                let (func, table, col, distinct, arg_expr) = self.parse_agg_args(AggFunc::Total, AggFunc::Total)?;
+                Ok(Expr::Aggregate { func, table, col, distinct, arg_expr })
             }
             TokenKind::Total => {
                 self.advance();

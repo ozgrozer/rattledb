@@ -213,6 +213,7 @@ impl Database {
             Plan::InsertExt(ins) => drizzle_exec::exec_insert_ext(self, ins, params),
             Plan::UpdateReturning(upd) => drizzle_exec::exec_update_returning(self, upd, params),
             Plan::DeleteReturning(del) => drizzle_exec::exec_delete_returning(self, del, params),
+            Plan::SelectSubquery(sel) => meta::exec_select_subquery(self, sel, params),
             Plan::SelectSqliteMaster(sel) => {
                 if sel.table.eq_ignore_ascii_case("sqlite_sequence") {
                     meta::exec_sqlite_sequence(self, sel, params)

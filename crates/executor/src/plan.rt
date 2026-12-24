@@ -91,6 +91,7 @@ pub enum Plan {
     UpdateReturning(UpdateStmt),
     DeleteReturning(DeleteStmt),
     SelectSqliteMaster(SelectStmt),
+    SelectSubquery(SelectStmt),
     SelectPointPk {
         table_idx: usize,
         pk_src: IntSource,
@@ -307,6 +308,7 @@ fn bind_insert(
     let has_ext = !ins.extra_rows.is_empty()
         || ins.on_conflict.is_some()
         || !ins.returning.is_empty()
+        || ins.default_values
         || has_defaults
         || ins.values.iter().any(|e| matches!(e, Expr::Default | Expr::CurrentTimestamp | Expr::Literal(sql_parser::Literal::Null)));
     if has_ext {
@@ -362,7 +364,10 @@ fn bind_select(
     if sel.table.is_empty() {
         return Ok(Plan::SelectNoFrom { items: sel.items });
     }
-    if sel.table.eq_ignore_ascii_case("sqlite_master") || sel.table.eq_ignore_ascii_case("sqlite_schema") {
+    if sel.from_subquery.is_some() {
+        return Ok(Plan::SelectSubquery(sel));
+    }
+    if sel.table.eq_ignore_ascii_case("sqlite_master") || sel.table.eq_ignore_ascii_case("sqlite_schema") || sel.table.eq_ignore_ascii_case("sqlite_sequence") {
         return Ok(Plan::SelectSqliteMaster(sel));
     }
     let table_idx = find_table_idx(table_names, &sel.table)?;
@@ -448,9 +453,12 @@ fn bind_select(
         if all_simple_aggs {
             let mut j = 0;
             while j < sel.items.len() {
-                if !matches!(sel.items[j], SelectItem::Aggregate { .. }) {
-                    all_simple_aggs = false;
-                    break;
+                match &sel.items[j] {
+                    SelectItem::Aggregate { distinct, arg_expr, .. } if !*distinct && arg_expr.is_none() => {}
+                    _ => {
+                        all_simple_aggs = false;
+                        break;
+                    }
                 }
                 j += 1;
             }
@@ -472,7 +480,7 @@ fn bind_select(
         let mut aggs = Vec::with_capacity(sel.items.len());
         let mut j = 0;
         while j < sel.items.len() {
-            if let SelectItem::Aggregate { func, table: _, col, alias, raw } = &sel.items[j] {
+            if let SelectItem::Aggregate { func, table: _, col, alias, raw, .. } = &sel.items[j] {
                 let col_idx = match col {
                     Some(c) => Some(
                         table
@@ -954,6 +962,7 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
         Plan::UpdateReturning(upd) => lines.push(format!("UPDATE {} RETURNING", upd.table)),
         Plan::DeleteReturning(del) => lines.push(format!("DELETE {} RETURNING", del.table)),
         Plan::SelectSqliteMaster(_) => lines.push("SCAN sqlite_master".to_string()),
+        Plan::SelectSubquery(_) => lines.push("SCAN SUBQUERY".to_string()),
         Plan::CreateTable(c) => lines.push(format!("CREATE TABLE {}", c.name)),
         Plan::DropTable(d) => lines.push(format!("DROP TABLE {}", d.name)),
         Plan::AlterTable(a) => lines.push(format!("ALTER TABLE {} ADD COLUMN {}", a.table, a.column.name)),
