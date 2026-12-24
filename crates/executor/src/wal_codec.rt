@@ -254,6 +254,8 @@ pub fn decode_create_table(data: &[u8]) -> Result<CreateTableStmt, String> {
         name,
         if_not_exists: true,
         columns,
+        table_unique: Vec::new(),
+        composite_pk: Vec::new(),
     })
 }
 
@@ -305,6 +307,7 @@ pub fn decode_create_index(data: &[u8]) -> Result<CreateIndexStmt, String> {
         name,
         table,
         column,
+        extra_columns: Vec::new(),
         unique,
         if_not_exists: true,
     })

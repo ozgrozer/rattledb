@@ -1,7 +1,7 @@
 // Expression evaluation, column kernels, top-K selection, and read-only SELECT execution.
 
 use btree::{ColumnStore, IndexKeyKind};
-use sql_parser::{Assignment, BinOp, Expr, Literal};
+use sql_parser::{Assignment, BinOp, DataType, Expr, Literal, OrderBy, SelectItem};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
 use crate::agg::{exec_group_by_single, run_aggregate};
 use crate::join::exec_join_plan;
@@ -19,7 +19,9 @@ pub fn is_select_plan(plan: &Plan) -> bool {
         | Plan::SelectIndexOrder { .. }
         | Plan::SelectJoin { .. }
         | Plan::SelectGroupBy { .. }
-        | Plan::SelectFullScan { .. } => true,
+        | Plan::SelectFullScan { .. }
+        | Plan::SelectNoFrom { .. }
+        | Plan::SelectExprScan { .. } => true,
         _ => false,
     }
 }
@@ -405,6 +407,193 @@ pub fn exec_select_plan(
             *limit,
             params,
         ),
+        Plan::SelectNoFrom { items } => {
+            let mut columns = Vec::with_capacity(items.len());
+            let mut row = Vec::with_capacity(items.len());
+            let mut i = 0;
+            while i < items.len() {
+                match &items[i] {
+                    SelectItem::Expr { expr, alias, raw } => {
+                        columns.push(match alias {
+                            Some(a) => a.clone(),
+                            None => raw.clone(),
+                        });
+                        row.push(eval_static_expr(expr, params)?);
+                    }
+                    SelectItem::Column(c) => {
+                        return Err(format!("no such column: {}", c));
+                    }
+                    _ => return Err("unsupported select item without FROM".to_string()),
+                }
+                i += 1;
+            }
+            Ok(QueryResult::Rows {
+                columns,
+                rows: vec![row],
+            })
+        }
+        Plan::SelectExprScan {
+            table_idx,
+            items,
+            selection,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } => {
+            let table = table_ref(tables, *table_idx)?;
+            let alive = &table.store.alive;
+            let n = alive.len();
+
+            // Build column names and alias expressions for ORDER BY lookup
+            let mut col_names: Vec<String> = Vec::new();
+            let mut alias_exprs: Vec<(String, Expr)> = Vec::new();
+            let mut p_idx = 0;
+            while p_idx < items.len() {
+                match &items[p_idx] {
+                    SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                        let mut c = 0;
+                        while c < table.schema.columns.len() {
+                            col_names.push(table.schema.columns[c].name.clone());
+                            c += 1;
+                        }
+                    }
+                    SelectItem::Column(name) | SelectItem::QualifiedColumn { column: name, .. } => {
+                        let ci = table
+                            .schema
+                            .col_index(name)
+                            .ok_or_else(|| format!("no such column: {}", name))?;
+                        col_names.push(table.schema.columns[ci].name.clone());
+                    }
+                    SelectItem::Expr { expr, alias, raw } => {
+                        let cname = match alias {
+                            Some(a) => {
+                                alias_exprs.push((a.to_ascii_lowercase(), expr.clone()));
+                                a.clone()
+                            }
+                            None => raw.clone(),
+                        };
+                        col_names.push(cname);
+                    }
+                    SelectItem::Aggregate { .. } => {
+                        return Err("unexpected aggregate in SelectExprScan".to_string());
+                    }
+                }
+                p_idx += 1;
+            }
+
+            let mut matching_slots: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                if alive[i] != 0 {
+                    let pass = match selection {
+                        Some(expr) => eval_bool_expr(table, i, expr, params)?,
+                        None => true,
+                    };
+                    if pass {
+                        matching_slots.push(i);
+                    }
+                }
+                i += 1;
+            }
+
+            // Evaluate ORDER BY keys for each matching slot
+            if !order_by.is_empty() {
+                let mut sort_keys: Vec<(usize, Vec<Value>)> = Vec::with_capacity(matching_slots.len());
+                let mut m = 0;
+                while m < matching_slots.len() {
+                    let slot = matching_slots[m];
+                    let mut keys = Vec::with_capacity(order_by.len());
+                    let mut o = 0;
+                    while o < order_by.len() {
+                        let ob = &order_by[o];
+                        let kv = if let Some(ref e) = ob.expr {
+                            eval_value_expr(table, slot, e, params)?
+                        } else {
+                            // Check table column first, then SELECT alias
+                            if let Some(ci) = table.schema.col_index(&ob.column) {
+                                table.read_value(ci, slot)
+                            } else {
+                                let low = ob.column.to_ascii_lowercase();
+                                let mut found_val: Option<Value> = None;
+                                let mut a = 0;
+                                while a < alias_exprs.len() {
+                                    if alias_exprs[a].0 == low {
+                                        found_val = Some(eval_value_expr(table, slot, &alias_exprs[a].1, params)?);
+                                        break;
+                                    }
+                                    a += 1;
+                                }
+                                match found_val {
+                                    Some(v) => v,
+                                    None => return Err(format!("no such column in ORDER BY: {}", ob.column)),
+                                }
+                            }
+                        };
+                        keys.push(kv);
+                        o += 1;
+                    }
+                    sort_keys.push((slot, keys));
+                    m += 1;
+                }
+                sort_keys.sort_by(|a, b| {
+                    let mut o = 0;
+                    while o < order_by.len() {
+                        let ord = cmp_values(&a.1[o], &b.1[o]);
+                        let ord = if order_by[o].desc { ord.reverse() } else { ord };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                        o += 1;
+                    }
+                    std::cmp::Ordering::Equal
+                });
+                matching_slots.clear();
+                let mut m2 = 0;
+                while m2 < sort_keys.len() {
+                    matching_slots.push(sort_keys[m2].0);
+                    m2 += 1;
+                }
+            }
+
+            let mut rows = Vec::with_capacity(matching_slots.len());
+            let mut j = 0;
+            while j < matching_slots.len() {
+                let slot = matching_slots[j];
+                let mut row = Vec::with_capacity(col_names.len());
+                let mut p2 = 0;
+                while p2 < items.len() {
+                    match &items[p2] {
+                        SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                            let mut c = 0;
+                            while c < table.schema.columns.len() {
+                                row.push(table.read_value(c, slot));
+                                c += 1;
+                            }
+                        }
+                        SelectItem::Column(name) | SelectItem::QualifiedColumn { column: name, .. } => {
+                            let ci = table.schema.col_index(name).unwrap();
+                            row.push(table.read_value(ci, slot));
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            row.push(eval_value_expr(table, slot, expr, params)?);
+                        }
+                        SelectItem::Aggregate { .. } => {}
+                    }
+                    p2 += 1;
+                }
+                rows.push(row);
+                j += 1;
+            }
+            if *distinct {
+                rows = deduplicate_rows(rows);
+            }
+            rows = apply_offset_limit(rows, *offset, *limit);
+            Ok(QueryResult::Rows {
+                columns: col_names,
+                rows,
+            })
+        }
         _ => Err("internal error: non-SELECT plan passed to exec_select_plan".to_string()),
     }
 }
@@ -762,12 +951,425 @@ pub fn eval_const_or_param_i64(expr: &Expr, params: &[ParamVal]) -> Result<i64, 
     }
 }
 
+pub fn value_is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Integer(n) => *n != 0,
+        Value::Real(f) => *f != 0.0,
+        Value::Text(s) => s.trim().parse::<f64>().map(|f| f != 0.0).unwrap_or(false),
+        Value::Blob(_) => false,
+    }
+}
+
+pub fn expr_contains_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Aggregate { .. } => true,
+        Expr::UnaryNeg(e) | Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            expr_contains_aggregate(e)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_aggregate(left) || expr_contains_aggregate(right)
+        }
+        Expr::Between { expr, low, high } => {
+            expr_contains_aggregate(expr) || expr_contains_aggregate(low) || expr_contains_aggregate(high)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_contains_aggregate(expr) || expr_contains_aggregate(pattern)
+        }
+        Expr::InList { expr, list, .. } => {
+            if expr_contains_aggregate(expr) {
+                return true;
+            }
+            let mut i = 0;
+            while i < list.len() {
+                if expr_contains_aggregate(&list[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        Expr::Function { args, .. } => {
+            let mut i = 0;
+            while i < args.len() {
+                if expr_contains_aggregate(&args[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        Expr::Case { operand, when_then, else_expr } => {
+            if let Some(op) = operand {
+                if expr_contains_aggregate(op) {
+                    return true;
+                }
+            }
+            let mut i = 0;
+            while i < when_then.len() {
+                if expr_contains_aggregate(&when_then[i].0) || expr_contains_aggregate(&when_then[i].1) {
+                    return true;
+                }
+                i += 1;
+            }
+            if let Some(el) = else_expr {
+                if expr_contains_aggregate(el) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn value_to_concat_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Integer(n) => format!("{}", n),
+        Value::Real(f) => format!("{}", f),
+        Value::Text(s) => s.clone(),
+        Value::Blob(b) => String::from_utf8_lossy(b).to_string(),
+    }
+}
+
+fn round_f64_digits(x: f64, digits: i64) -> f64 {
+    let d = if digits < 0 { 0 } else if digits > 12 { 12 } else { digits };
+    let mut scale: f64 = 1.0;
+    let mut i: i64 = 0;
+    while i < d {
+        scale *= 10.0;
+        i += 1;
+    }
+    let scaled = x * scale;
+    let rounded = if scaled >= 0.0 {
+        ((scaled + 0.5) as i64) as f64
+    } else {
+        ((scaled - 0.5) as i64) as f64
+    };
+    rounded / scale
+}
+
+pub fn eval_binary_value(lv: Value, op: BinOp, rv: Value) -> Result<Value, String> {
+    match op {
+        BinOp::And => {
+            let lb = match &lv { Value::Null => None, _ => Some(value_is_truthy(&lv)) };
+            let rb = match &rv { Value::Null => None, _ => Some(value_is_truthy(&rv)) };
+            match (lb, rb) {
+                (Some(false), _) | (_, Some(false)) => Ok(Value::Integer(0)),
+                (Some(true), Some(true)) => Ok(Value::Integer(1)),
+                _ => Ok(Value::Null),
+            }
+        }
+        BinOp::Or => {
+            let lb = match &lv { Value::Null => None, _ => Some(value_is_truthy(&lv)) };
+            let rb = match &rv { Value::Null => None, _ => Some(value_is_truthy(&rv)) };
+            match (lb, rb) {
+                (Some(true), _) | (_, Some(true)) => Ok(Value::Integer(1)),
+                (Some(false), Some(false)) => Ok(Value::Integer(0)),
+                _ => Ok(Value::Null),
+            }
+        }
+        BinOp::Concat => {
+            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut s = value_to_concat_str(&lv);
+            s.push_str(&value_to_concat_str(&rv));
+            Ok(Value::Text(s))
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let ord = cmp_values(&lv, &rv);
+            let res = match op {
+                BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                BinOp::Lt => ord == std::cmp::Ordering::Less,
+                BinOp::Le => ord != std::cmp::Ordering::Greater,
+                BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                BinOp::Ge => ord != std::cmp::Ordering::Less,
+                _ => false,
+            };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                return Ok(Value::Null);
+            }
+            match (&lv, &rv) {
+                (Value::Integer(a), Value::Integer(b)) => match op {
+                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(*b))),
+                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(*b))),
+                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(*b))),
+                    BinOp::Div => {
+                        if *b == 0 { Ok(Value::Null) } else { Ok(Value::Integer(a / b)) }
+                    }
+                    BinOp::Mod => {
+                        if *b == 0 { Ok(Value::Null) } else { Ok(Value::Integer(a % b)) }
+                    }
+                    _ => Ok(Value::Null),
+                },
+                _ => {
+                    let fa = lv.as_f64().unwrap_or(0.0);
+                    let fb = rv.as_f64().unwrap_or(0.0);
+                    match op {
+                        BinOp::Add => Ok(Value::Real(fa + fb)),
+                        BinOp::Sub => Ok(Value::Real(fa - fb)),
+                        BinOp::Mul => Ok(Value::Real(fa * fb)),
+                        BinOp::Div => {
+                            if fb == 0.0 { Ok(Value::Null) } else { Ok(Value::Real(fa / fb)) }
+                        }
+                        BinOp::Mod => {
+                            let ia = fa as i64;
+                            let ib = fb as i64;
+                            if ib == 0 { Ok(Value::Null) } else { Ok(Value::Integer(ia % ib)) }
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn eval_cast_value(v: Value, dt: DataType) -> Value {
+    if matches!(v, Value::Null) {
+        return Value::Null;
+    }
+    match dt {
+        DataType::Integer => match v {
+            Value::Integer(n) => Value::Integer(n),
+            Value::Real(f) => Value::Integer(f as i64),
+            Value::Text(s) => {
+                // SQLite parses leading integer prefix
+                let t = s.trim_start();
+                let bytes = t.as_bytes();
+                let mut i = 0;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let n = t[..i].parse::<i64>().unwrap_or(0);
+                Value::Integer(n)
+            }
+            Value::Blob(_) => Value::Integer(0),
+            Value::Null => Value::Null,
+        },
+        DataType::Real => match v {
+            Value::Integer(n) => Value::Real(n as f64),
+            Value::Real(f) => Value::Real(f),
+            Value::Text(s) => Value::Real(s.trim().parse::<f64>().unwrap_or(0.0)),
+            Value::Blob(_) => Value::Real(0.0),
+            Value::Null => Value::Null,
+        },
+        DataType::Text => Value::Text(value_to_concat_str(&v)),
+        DataType::Blob => match v {
+            Value::Blob(b) => Value::Blob(b),
+            other => Value::Blob(value_to_concat_str(&other).into_bytes()),
+        },
+    }
+}
+
+pub fn eval_scalar_fn(name: &str, args: Vec<Value>) -> Result<Value, String> {
+    let fname = name.to_ascii_lowercase();
+    match fname.as_str() {
+        "typeof" => {
+            if args.len() != 1 {
+                return Err("typeof() takes 1 argument".to_string());
+            }
+            let t = match &args[0] {
+                Value::Null => "null",
+                Value::Integer(_) => "integer",
+                Value::Real(_) => "real",
+                Value::Text(_) => "text",
+                Value::Blob(_) => "blob",
+            };
+            Ok(Value::Text(t.to_string()))
+        }
+        "coalesce" => {
+            let mut i = 0;
+            while i < args.len() {
+                if !matches!(args[i], Value::Null) {
+                    return Ok(args[i].clone());
+                }
+                i += 1;
+            }
+            Ok(Value::Null)
+        }
+        "ifnull" => {
+            if args.len() != 2 {
+                return Err("ifnull() takes 2 arguments".to_string());
+            }
+            if !matches!(args[0], Value::Null) {
+                Ok(args[0].clone())
+            } else {
+                Ok(args[1].clone())
+            }
+        }
+        "nullif" => {
+            if args.len() != 2 {
+                return Err("nullif() takes 2 arguments".to_string());
+            }
+            if !matches!(args[0], Value::Null)
+                && !matches!(args[1], Value::Null)
+                && cmp_values(&args[0], &args[1]) == std::cmp::Ordering::Equal
+            {
+                Ok(Value::Null)
+            } else {
+                Ok(args[0].clone())
+            }
+        }
+        "length" => {
+            if args.len() != 1 {
+                return Err("length() takes 1 argument".to_string());
+            }
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => Ok(Value::Integer(s.chars().count() as i64)),
+                Value::Blob(b) => Ok(Value::Integer(b.len() as i64)),
+                other => Ok(Value::Integer(value_to_concat_str(other).chars().count() as i64)),
+            }
+        }
+        "upper" => {
+            if args.len() != 1 {
+                return Err("upper() takes 1 argument".to_string());
+            }
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                other => Ok(Value::Text(value_to_concat_str(other).to_ascii_uppercase())),
+            }
+        }
+        "lower" => {
+            if args.len() != 1 {
+                return Err("lower() takes 1 argument".to_string());
+            }
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                other => Ok(Value::Text(value_to_concat_str(other).to_ascii_lowercase())),
+            }
+        }
+        "substr" | "substring" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err("substr() takes 2 or 3 arguments".to_string());
+            }
+            if matches!(args[0], Value::Null)
+                || matches!(args[1], Value::Null)
+                || (args.len() == 3 && matches!(args[2], Value::Null))
+            {
+                return Ok(Value::Null);
+            }
+            let s = value_to_concat_str(&args[0]);
+            let chars: Vec<char> = s.chars().collect();
+            let clen = chars.len() as i64;
+            let mut start = args[1].as_i64().unwrap_or(1);
+            let mut take_len: Option<i64> = if args.len() == 3 {
+                Some(args[2].as_i64().unwrap_or(0))
+            } else {
+                None
+            };
+            if start < 0 {
+                start = clen + start + 1;
+            }
+            if start <= 0 {
+                if let Some(ref mut l) = take_len {
+                    *l += start - 1;
+                }
+                start = 1;
+            }
+            let idx0 = (start - 1) as usize;
+            if idx0 >= chars.len() {
+                return Ok(Value::Text(String::new()));
+            }
+            let end_idx = match take_len {
+                Some(l) if l <= 0 => idx0,
+                Some(l) => {
+                    let e = idx0.saturating_add(l as usize);
+                    if e < chars.len() { e } else { chars.len() }
+                }
+                None => chars.len(),
+            };
+            let mut out = String::new();
+            let mut k = idx0;
+            while k < end_idx {
+                out.push(chars[k]);
+                k += 1;
+            }
+            Ok(Value::Text(out))
+        }
+        "trim" | "ltrim" | "rtrim" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(format!("{}() takes 1 or 2 arguments", fname));
+            }
+            if matches!(args[0], Value::Null) || (args.len() == 2 && matches!(args[1], Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let s = value_to_concat_str(&args[0]);
+            let chars_to_trim: Vec<char> = if args.len() == 2 {
+                value_to_concat_str(&args[1]).chars().collect()
+            } else {
+                vec![' ']
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let mut start = 0;
+            let mut end = chars.len();
+            if fname == "trim" || fname == "ltrim" {
+                while start < end && chars_to_trim.contains(&chars[start]) {
+                    start += 1;
+                }
+            }
+            if fname == "trim" || fname == "rtrim" {
+                while end > start && chars_to_trim.contains(&chars[end - 1]) {
+                    end -= 1;
+                }
+            }
+            let mut out = String::new();
+            let mut k = start;
+            while k < end {
+                out.push(chars[k]);
+                k += 1;
+            }
+            Ok(Value::Text(out))
+        }
+        "abs" => {
+            if args.len() != 1 {
+                return Err("abs() takes 1 argument".to_string());
+            }
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Integer(n) => Ok(Value::Integer(n.wrapping_abs())),
+                Value::Real(f) => Ok(Value::Real(if *f < 0.0 { -*f } else { *f })),
+                other => {
+                    let f = other.as_f64().unwrap_or(0.0);
+                    Ok(Value::Real(if f < 0.0 { -f } else { f }))
+                }
+            }
+        }
+        "round" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err("round() takes 1 or 2 arguments".to_string());
+            }
+            if matches!(args[0], Value::Null) || (args.len() == 2 && matches!(args[1], Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let x = args[0].as_f64().unwrap_or(0.0);
+            let digits = if args.len() == 2 { args[1].as_i64().unwrap_or(0) } else { 0 };
+            Ok(Value::Real(round_f64_digits(x, digits)))
+        }
+        _ => Err(format!("no such function: {}", name)),
+    }
+}
+
 pub fn eval_static_expr(expr: &Expr, params: &[ParamVal]) -> Result<Value, String> {
     match expr {
         Expr::Literal(Literal::Null) => Ok(Value::Null),
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Blob(b)) => Ok(Value::Blob(b.clone())),
         Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
@@ -776,10 +1378,112 @@ pub fn eval_static_expr(expr: &Expr, params: &[ParamVal]) -> Result<Value, Strin
             Ok(params[*idx].to_value())
         }
         Expr::UnaryNeg(inner) => match eval_static_expr(inner, params)? {
+            Value::Null => Ok(Value::Null),
             Value::Integer(v) => Ok(Value::Integer(-v)),
             Value::Real(v) => Ok(Value::Real(-v)),
             _ => Err("cannot negate non-numeric value".to_string()),
         },
+        Expr::Not(inner) => match eval_static_expr(inner, params)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(Value::Integer(if value_is_truthy(&v) { 0 } else { 1 })),
+        },
+        Expr::IsNull { expr, negated } => {
+            let v = eval_static_expr(expr, params)?;
+            let is_n = matches!(v, Value::Null);
+            let res = if *negated { !is_n } else { is_n };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::InList { expr, list, negated } => {
+            let v = eval_static_expr(expr, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut found = false;
+            let mut saw_null = false;
+            let mut i = 0;
+            while i < list.len() {
+                let item = eval_static_expr(&list[i], params)?;
+                if matches!(item, Value::Null) {
+                    saw_null = true;
+                } else if cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if found {
+                Ok(Value::Integer(if *negated { 0 } else { 1 }))
+            } else if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Integer(if *negated { 1 } else { 0 }))
+            }
+        }
+        Expr::Like { expr, pattern, negated } => {
+            let v = eval_static_expr(expr, params)?;
+            let p = eval_static_expr(pattern, params)?;
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let matched = like_match(&value_to_concat_str(&v), &value_to_concat_str(&p));
+            let res = if *negated { !matched } else { matched };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_static_expr(expr, params)?;
+            let lo = eval_static_expr(low, params)?;
+            let hi = eval_static_expr(high, params)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let res = cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater;
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::Binary { left, op, right } => {
+            let lv = eval_static_expr(left, params)?;
+            let rv = eval_static_expr(right, params)?;
+            eval_binary_value(lv, *op, rv)
+        }
+        Expr::Function { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            let mut i = 0;
+            while i < args.len() {
+                vals.push(eval_static_expr(&args[i], params)?);
+                i += 1;
+            }
+            eval_scalar_fn(name, vals)
+        }
+        Expr::Cast { expr, data_type } => {
+            let v = eval_static_expr(expr, params)?;
+            Ok(eval_cast_value(v, data_type.clone()))
+        }
+        Expr::Case { operand, when_then, else_expr } => {
+            let op_val = match operand {
+                Some(op) => Some(eval_static_expr(op, params)?),
+                None => None,
+            };
+            let mut i = 0;
+            while i < when_then.len() {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let wv = eval_static_expr(&when_then[i].0, params)?;
+                        !matches!(ov, Value::Null)
+                            && !matches!(wv, Value::Null)
+                            && cmp_values(ov, &wv) == std::cmp::Ordering::Equal
+                    }
+                    None => value_is_truthy(&eval_static_expr(&when_then[i].0, params)?),
+                };
+                if matched {
+                    return eval_static_expr(&when_then[i].1, params);
+                }
+                i += 1;
+            }
+            match else_expr {
+                Some(el) => eval_static_expr(el, params),
+                None => Ok(Value::Null),
+            }
+        }
         _ => Err("unsupported expression in VALUES".to_string()),
     }
 }
@@ -795,6 +1499,7 @@ pub fn eval_value_expr(
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Blob(b)) => Ok(Value::Blob(b.clone())),
         Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
@@ -817,34 +1522,110 @@ pub fn eval_value_expr(
             Ok(table.read_value(ci, slot))
         }
         Expr::UnaryNeg(inner) => match eval_value_expr(table, slot, inner, params)? {
+            Value::Null => Ok(Value::Null),
             Value::Integer(v) => Ok(Value::Integer(-v)),
             Value::Real(v) => Ok(Value::Real(-v)),
             _ => Err("cannot negate non-numeric value".to_string()),
         },
+        Expr::Not(inner) => match eval_value_expr(table, slot, inner, params)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(Value::Integer(if value_is_truthy(&v) { 0 } else { 1 })),
+        },
+        Expr::IsNull { expr, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let is_n = matches!(v, Value::Null);
+            let res = if *negated { !is_n } else { is_n };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::InList { expr, list, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut found = false;
+            let mut saw_null = false;
+            let mut i = 0;
+            while i < list.len() {
+                let item = eval_value_expr(table, slot, &list[i], params)?;
+                if matches!(item, Value::Null) {
+                    saw_null = true;
+                } else if cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if found {
+                Ok(Value::Integer(if *negated { 0 } else { 1 }))
+            } else if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Integer(if *negated { 1 } else { 0 }))
+            }
+        }
+        Expr::Like { expr, pattern, negated } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let p = eval_value_expr(table, slot, pattern, params)?;
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let matched = like_match(&value_to_concat_str(&v), &value_to_concat_str(&p));
+            let res = if *negated { !matched } else { matched };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            let lo = eval_value_expr(table, slot, low, params)?;
+            let hi = eval_value_expr(table, slot, high, params)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let res = cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater;
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
         Expr::Binary { left, op, right } => {
             let lv = eval_value_expr(table, slot, left, params)?;
             let rv = eval_value_expr(table, slot, right, params)?;
-            match (lv, rv) {
-                (Value::Integer(a), Value::Integer(b)) => match op {
-                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
-                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
-                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
-                    BinOp::Div => {
-                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
+            eval_binary_value(lv, *op, rv)
+        }
+        Expr::Function { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            let mut i = 0;
+            while i < args.len() {
+                vals.push(eval_value_expr(table, slot, &args[i], params)?);
+                i += 1;
+            }
+            eval_scalar_fn(name, vals)
+        }
+        Expr::Cast { expr, data_type } => {
+            let v = eval_value_expr(table, slot, expr, params)?;
+            Ok(eval_cast_value(v, data_type.clone()))
+        }
+        Expr::Case { operand, when_then, else_expr } => {
+            let op_val = match operand {
+                Some(op) => Some(eval_value_expr(table, slot, op, params)?),
+                None => None,
+            };
+            let mut i = 0;
+            while i < when_then.len() {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let wv = eval_value_expr(table, slot, &when_then[i].0, params)?;
+                        !matches!(ov, Value::Null)
+                            && !matches!(wv, Value::Null)
+                            && cmp_values(ov, &wv) == std::cmp::Ordering::Equal
                     }
-                    _ => Err("invalid arithmetic operator".to_string()),
-                },
-                (a, b) => {
-                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    match op {
-                        BinOp::Add => Ok(Value::Real(fa + fb)),
-                        BinOp::Sub => Ok(Value::Real(fa - fb)),
-                        BinOp::Mul => Ok(Value::Real(fa * fb)),
-                        BinOp::Div => Ok(Value::Real(fa / fb)),
-                        _ => Err("invalid arithmetic operator".to_string()),
-                    }
+                    None => value_is_truthy(&eval_value_expr(table, slot, &when_then[i].0, params)?),
+                };
+                if matched {
+                    return eval_value_expr(table, slot, &when_then[i].1, params);
                 }
+                i += 1;
+            }
+            match else_expr {
+                Some(el) => eval_value_expr(table, slot, el, params),
+                None => Ok(Value::Null),
             }
         }
         _ => Err("invalid value expression".to_string()),
@@ -857,82 +1638,11 @@ pub fn eval_bool_expr(
     expr: &Expr,
     params: &[ParamVal],
 ) -> Result<bool, String> {
-    match expr {
-        Expr::Not(inner) => Ok(!eval_bool_expr(table, slot, inner, params)?),
-        Expr::IsNull { expr, negated } => {
-            let v = eval_value_expr(table, slot, expr, params)?;
-            let is_n = matches!(v, Value::Null);
-            Ok(if *negated { !is_n } else { is_n })
-        }
-        Expr::InList { expr, list, negated } => {
-            let v = eval_value_expr(table, slot, expr, params)?;
-            if matches!(v, Value::Null) {
-                return Ok(false);
-            }
-            let mut found = false;
-            let mut i = 0;
-            while i < list.len() {
-                let item = eval_value_expr(table, slot, &list[i], params)?;
-                if !matches!(item, Value::Null) && cmp_values(&v, &item) == std::cmp::Ordering::Equal {
-                    found = true;
-                    break;
-                }
-                i += 1;
-            }
-            Ok(if *negated { !found } else { found })
-        }
-        Expr::Like { expr, pattern, negated } => {
-            let v = eval_value_expr(table, slot, expr, params)?;
-            let p = eval_value_expr(table, slot, pattern, params)?;
-            match (v, p) {
-                (Value::Text(s), Value::Text(pat)) => {
-                    let matched = like_match(&s, &pat);
-                    Ok(if *negated { !matched } else { matched })
-                }
-                _ => Ok(false),
-            }
-        }
-        Expr::Between { expr, low, high } => {
-            let v = eval_value_expr(table, slot, expr, params)?;
-            let lo = eval_value_expr(table, slot, low, params)?;
-            let hi = eval_value_expr(table, slot, high, params)?;
-            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
-                return Ok(false);
-            }
-            Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
-                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
-        }
-        Expr::Binary { left, op, right } => match op {
-            BinOp::And => Ok(eval_bool_expr(table, slot, left, params)?
-                && eval_bool_expr(table, slot, right, params)?),
-            BinOp::Or => Ok(eval_bool_expr(table, slot, left, params)?
-                || eval_bool_expr(table, slot, right, params)?),
-            _ => {
-                let lv = eval_value_expr(table, slot, left, params)?;
-                let rv = eval_value_expr(table, slot, right, params)?;
-                if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
-                    return Ok(false);
-                }
-                let ord = cmp_values(&lv, &rv);
-                Ok(match op {
-                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
-                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
-                    BinOp::Lt => ord == std::cmp::Ordering::Less,
-                    BinOp::Le => ord != std::cmp::Ordering::Greater,
-                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
-                    BinOp::Ge => ord != std::cmp::Ordering::Less,
-                    _ => false,
-                })
-            }
-        },
-        _ => {
-            let v = eval_value_expr(table, slot, expr, params)?;
-            Ok(v.as_i64().unwrap_or(0) != 0)
-        }
-    }
+    let v = eval_value_expr(table, slot, expr, params)?;
+    Ok(value_is_truthy(&v))
 }
 
-/// Standard SQL LIKE matcher supporting '%' (0+ chars) and '_' (1 char).
+/// SQLite ASCII case-insensitive LIKE matcher supporting '%' (0+ chars) and '_' (1 char).
 pub fn like_match(text: &str, pattern: &str) -> bool {
     let tb = text.as_bytes();
     let pb = pattern.as_bytes();
@@ -942,7 +1652,7 @@ pub fn like_match(text: &str, pattern: &str) -> bool {
     let mut star_ti: usize = 0;
 
     while ti < tb.len() {
-        if pi < pb.len() && (pb[pi] == b'_' || pb[pi] == tb[ti]) {
+        if pi < pb.len() && (pb[pi] == b'_' || pb[pi].to_ascii_lowercase() == tb[ti].to_ascii_lowercase()) {
             ti += 1;
             pi += 1;
         } else if pi < pb.len() && pb[pi] == b'%' {
@@ -999,11 +1709,23 @@ pub fn apply_offset_limit(rows: Vec<Row>, offset: Option<usize>, limit: Option<u
     rows[start..end].to_vec()
 }
 
+fn value_type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Integer(_) | Value::Real(_) => 1,
+        Value::Text(_) => 2,
+        Value::Blob(_) => 3,
+    }
+}
+
 pub fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let ra = value_type_rank(a);
+    let rb = value_type_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
     match (a, b) {
         (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Less,
-        (_, Value::Null) => std::cmp::Ordering::Greater,
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         (Value::Real(x), Value::Real(y)) => {
             if x < y { std::cmp::Ordering::Less }
@@ -1023,11 +1745,23 @@ pub fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
             else { std::cmp::Ordering::Equal }
         }
         (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
     }
 }
 
 pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp::Ordering {
+    let na = table.store.is_null(col, a);
+    let nb = table.store.is_null(col, b);
+    if na && nb {
+        return std::cmp::Ordering::Equal;
+    }
+    if na {
+        return std::cmp::Ordering::Less;
+    }
+    if nb {
+        return std::cmp::Ordering::Greater;
+    }
     match &table.store.columns[col] {
         ColumnStore::Integer(v) => v[a].cmp(&v[b]),
         ColumnStore::Real(v) => {
@@ -1043,7 +1777,6 @@ pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp:
         }
     }
 }
-
 
 fn materialize_slots(
     table: &Table,

@@ -3,9 +3,7 @@
 use sql_parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem};
 use storage::fnv1a_64;
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
-use crate::eval::{
-    apply_offset_limit, cmp_values, deduplicate_rows, eval_bool_expr, like_match,
-};
+use crate::eval::{apply_offset_limit, cmp_values, deduplicate_rows, eval_binary_value, eval_bool_expr, eval_cast_value, eval_scalar_fn, like_match, value_is_truthy};
 use crate::join::{CombinedSchema, eval_row_value_expr};
 use crate::plan::{BoundAgg, table_ref};
 
@@ -129,6 +127,7 @@ impl AggState {
                 Some(v) => v.clone(),
                 None => Value::Null,
             },
+            AggFunc::Total => Value::Real(self.sum_f),
         }
     }
 }
@@ -170,6 +169,8 @@ fn eval_having_value_expr(
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Blob(b)) => Ok(Value::Blob(b.clone())),
+        Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
                 return Err(format!("missing parameter ?{}", idx + 1));
@@ -206,33 +207,105 @@ fn eval_having_value_expr(
             Value::Null => Ok(Value::Null),
             _ => Err("cannot negate non-numeric value".to_string()),
         },
+        Expr::Not(inner) => match eval_having_value_expr(schema, rows, group_indices, inner, params)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(Value::Integer(if value_is_truthy(&v) { 0 } else { 1 })),
+        },
+        Expr::IsNull { expr, negated } => {
+            let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
+            let is_n = matches!(v, Value::Null);
+            let res = if *negated { !is_n } else { is_n };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::InList { expr, list, negated } => {
+            let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut found = false;
+            let mut saw_null = false;
+            let mut i = 0;
+            while i < list.len() {
+                let item = eval_having_value_expr(schema, rows, group_indices, &list[i], params)?;
+                if matches!(item, Value::Null) {
+                    saw_null = true;
+                } else if cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if found {
+                Ok(Value::Integer(if *negated { 0 } else { 1 }))
+            } else if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Integer(if *negated { 1 } else { 0 }))
+            }
+        }
+        Expr::Like { expr, pattern, negated } => {
+            let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
+            let p = eval_having_value_expr(schema, rows, group_indices, pattern, params)?;
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let matched = like_match(&v.display_string(), &p.display_string());
+            let res = if *negated { !matched } else { matched };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
+            let lo = eval_having_value_expr(schema, rows, group_indices, low, params)?;
+            let hi = eval_having_value_expr(schema, rows, group_indices, high, params)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let res = cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater;
+            Ok(Value::Integer(if res { 1 } else { 0 }))
+        }
         Expr::Binary { left, op, right } => {
             let lv = eval_having_value_expr(schema, rows, group_indices, left, params)?;
             let rv = eval_having_value_expr(schema, rows, group_indices, right, params)?;
-            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
-                return Ok(Value::Null);
+            eval_binary_value(lv, *op, rv)
+        }
+        Expr::Function { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            let mut i = 0;
+            while i < args.len() {
+                vals.push(eval_having_value_expr(schema, rows, group_indices, &args[i], params)?);
+                i += 1;
             }
-            match (lv, rv) {
-                (Value::Integer(a), Value::Integer(b)) => match op {
-                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
-                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
-                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
-                    BinOp::Div => {
-                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
+            eval_scalar_fn(name, vals)
+        }
+        Expr::Cast { expr, data_type } => {
+            let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
+            Ok(eval_cast_value(v, data_type.clone()))
+        }
+        Expr::Case { operand, when_then, else_expr } => {
+            let op_val = match operand {
+                Some(op) => Some(eval_having_value_expr(schema, rows, group_indices, op, params)?),
+                None => None,
+            };
+            let mut i = 0;
+            while i < when_then.len() {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let wv = eval_having_value_expr(schema, rows, group_indices, &when_then[i].0, params)?;
+                        !matches!(ov, Value::Null)
+                            && !matches!(wv, Value::Null)
+                            && cmp_values(ov, &wv) == std::cmp::Ordering::Equal
                     }
-                    _ => Err("invalid arithmetic operator".to_string()),
-                },
-                (a, b) => {
-                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    match op {
-                        BinOp::Add => Ok(Value::Real(fa + fb)),
-                        BinOp::Sub => Ok(Value::Real(fa - fb)),
-                        BinOp::Mul => Ok(Value::Real(fa * fb)),
-                        BinOp::Div => Ok(Value::Real(fa / fb)),
-                        _ => Err("invalid arithmetic operator".to_string()),
-                    }
+                    None => value_is_truthy(&eval_having_value_expr(schema, rows, group_indices, &when_then[i].0, params)?),
+                };
+                if matched {
+                    return eval_having_value_expr(schema, rows, group_indices, &when_then[i].1, params);
                 }
+                i += 1;
+            }
+            match else_expr {
+                Some(el) => eval_having_value_expr(schema, rows, group_indices, el, params),
+                None => Ok(Value::Null),
             }
         }
         _ => Err("unsupported expression in HAVING".to_string()),
@@ -329,7 +402,7 @@ pub fn exec_group_by_single(
     selection: &Option<Expr>,
     group_by: &[Expr],
     having: &Option<Expr>,
-    order_by: &Option<OrderBy>,
+    order_by: &[OrderBy],
     distinct: bool,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -364,7 +437,7 @@ pub fn exec_group_by_rows(
     group_by: &[Expr],
     having: &Option<Expr>,
     items: &[SelectItem],
-    order_by: &Option<OrderBy>,
+    order_by: &[OrderBy],
     distinct: bool,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -427,13 +500,21 @@ pub fn exec_group_by_rows(
     while ii < items.len() {
         match &items[ii] {
             SelectItem::Column(name) => col_names.push(name.clone()),
-            SelectItem::QualifiedColumn { table, column } => {
-                col_names.push(format!("{}.{}", table, column));
+            SelectItem::QualifiedColumn { table: _, column } => {
+                col_names.push(column.clone());
             }
-            SelectItem::Aggregate { func, table: _, col } => match col {
-                Some(c) => col_names.push(format!("{:?}({})", func, c)),
-                None => col_names.push("COUNT(*)".to_string()),
-            },
+            SelectItem::Aggregate { alias, raw, .. } => {
+                col_names.push(match alias {
+                    Some(a) => a.clone(),
+                    None => raw.clone(),
+                });
+            }
+            SelectItem::Expr { alias, raw, .. } => {
+                col_names.push(match alias {
+                    Some(a) => a.clone(),
+                    None => raw.clone(),
+                });
+            }
             SelectItem::Wildcard => {
                 let mut c = 0;
                 while c < schema.col_names.len() {
@@ -453,7 +534,7 @@ pub fn exec_group_by_rows(
         ii += 1;
     }
 
-    let mut out_rows: Vec<Row> = Vec::new();
+    let mut out_rows_with_keys: Vec<(Row, Vec<Value>)> = Vec::new();
     let mut g = 0;
     while g < group_members.len() {
         let members = &group_members[g];
@@ -482,7 +563,7 @@ pub fn exec_group_by_rows(
                             row.push(rows[members[0]][ci].clone());
                         }
                     }
-                    SelectItem::Aggregate { func, table, col } => {
+                    SelectItem::Aggregate { func, table, col, .. } => {
                         let v = compute_group_agg(
                             schema,
                             rows,
@@ -491,6 +572,10 @@ pub fn exec_group_by_rows(
                             table.as_deref(),
                             col.as_deref(),
                         )?;
+                        row.push(v);
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let v = eval_having_value_expr(schema, rows, members, expr, params)?;
                         row.push(v);
                     }
                     SelectItem::Wildcard => {
@@ -519,34 +604,65 @@ pub fn exec_group_by_rows(
                 }
                 p += 1;
             }
-            out_rows.push(row);
+            let mut sort_keys = Vec::with_capacity(order_by.len());
+            let mut o = 0;
+            while o < order_by.len() {
+                let ob = &order_by[o];
+                let kv = if let Some(ref e) = ob.expr {
+                    eval_having_value_expr(schema, rows, members, e, params)?
+                } else {
+                    let target = ob.column.to_ascii_lowercase();
+                    let mut found: Option<Value> = None;
+                    if ob.table.is_none() {
+                        let mut c = 0;
+                        while c < col_names.len() {
+                            if col_names[c].to_ascii_lowercase() == target {
+                                found = Some(row[c].clone());
+                                break;
+                            }
+                            c += 1;
+                        }
+                    }
+                    match found {
+                        Some(v) => v,
+                        None => {
+                            let ci = schema.resolve_col(ob.table.as_deref(), &ob.column)?;
+                            if members.is_empty() {
+                                Value::Null
+                            } else {
+                                rows[members[0]][ci].clone()
+                            }
+                        }
+                    }
+                };
+                sort_keys.push(kv);
+                o += 1;
+            }
+            out_rows_with_keys.push((row, sort_keys));
         }
         g += 1;
     }
 
-    if let Some(ob) = order_by {
-        let target = ob.column.to_ascii_lowercase();
-        let qualified = ob
-            .table
-            .as_ref()
-            .map(|t| format!("{}.{}", t.to_ascii_lowercase(), target));
-        let mut ord_col: Option<usize> = None;
-        let mut c = 0;
-        while c < col_names.len() {
-            let cn = col_names[c].to_ascii_lowercase();
-            if cn == target || qualified.as_deref() == Some(cn.as_str()) {
-                ord_col = Some(c);
-                break;
+    if !order_by.is_empty() {
+        out_rows_with_keys.sort_by(|a, b| {
+            let mut o = 0;
+            while o < order_by.len() {
+                let ord = cmp_values(&a.1[o], &b.1[o]);
+                let ord = if order_by[o].desc { ord.reverse() } else { ord };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                o += 1;
             }
-            c += 1;
-        }
-        if let Some(oc) = ord_col {
-            let desc = ob.desc;
-            out_rows.sort_by(|a, b| {
-                let ord = cmp_values(&a[oc], &b[oc]);
-                if desc { ord.reverse() } else { ord }
-            });
-        }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    let mut out_rows: Vec<Row> = Vec::with_capacity(out_rows_with_keys.len());
+    let mut ri = 0;
+    while ri < out_rows_with_keys.len() {
+        out_rows.push(out_rows_with_keys[ri].0.clone());
+        ri += 1;
     }
 
     if distinct {
@@ -596,9 +712,48 @@ pub fn run_aggregate(
                 AggFunc::Sum => {
                     let col = agg.col.unwrap();
                     if let Some(slice) = table.store.int_slice(col) {
-                        out.push(Value::Integer(sum_int_column(slice, alive, &table.store.nulls[col])));
+                        let mut any = false;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && !table.store.is_null(col, i) {
+                                any = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if any {
+                            out.push(Value::Integer(sum_int_column(slice, alive, &table.store.nulls[col])));
+                        } else {
+                            out.push(Value::Null);
+                        }
                     } else if let Some(slice) = table.store.real_slice(col) {
                         let mut sum = 0.0f64;
+                        let mut any = false;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && !table.store.is_null(col, i) {
+                                sum += slice[i];
+                                any = true;
+                            }
+                            i += 1;
+                        }
+                        if any { out.push(Value::Real(sum)); } else { out.push(Value::Null); }
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+                AggFunc::Total => {
+                    let col = agg.col.unwrap();
+                    let mut sum = 0.0f64;
+                    if let Some(slice) = table.store.int_slice(col) {
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && !table.store.is_null(col, i) {
+                                sum += slice[i] as f64;
+                            }
+                            i += 1;
+                        }
+                    } else if let Some(slice) = table.store.real_slice(col) {
                         let mut i = 0;
                         while i < n {
                             if alive[i] != 0 && !table.store.is_null(col, i) {
@@ -606,10 +761,8 @@ pub fn run_aggregate(
                             }
                             i += 1;
                         }
-                        out.push(Value::Real(sum));
-                    } else {
-                        out.push(Value::Null);
                     }
+                    out.push(Value::Real(sum));
                 }
                 AggFunc::Avg => {
                     let col = agg.col.unwrap();
@@ -667,7 +820,20 @@ pub fn run_aggregate(
                         }
                         if found { out.push(Value::Integer(best)); } else { out.push(Value::Null); }
                     } else {
-                        out.push(Value::Null);
+                        let mut best: Option<Value> = None;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && !table.store.is_null(col, i) {
+                                let v = table.read_value(col, i);
+                                let take = match &best {
+                                    None => true,
+                                    Some(b) => cmp_values(&v, b) == std::cmp::Ordering::Less,
+                                };
+                                if take { best = Some(v); }
+                            }
+                            i += 1;
+                        }
+                        out.push(best.unwrap_or(Value::Null));
                     }
                 }
                 AggFunc::Max => {
@@ -688,7 +854,20 @@ pub fn run_aggregate(
                         }
                         if found { out.push(Value::Integer(best)); } else { out.push(Value::Null); }
                     } else {
-                        out.push(Value::Null);
+                        let mut best: Option<Value> = None;
+                        let mut i = 0;
+                        while i < n {
+                            if alive[i] != 0 && !table.store.is_null(col, i) {
+                                let v = table.read_value(col, i);
+                                let take = match &best {
+                                    None => true,
+                                    Some(b) => cmp_values(&v, b) == std::cmp::Ordering::Greater,
+                                };
+                                if take { best = Some(v); }
+                            }
+                            i += 1;
+                        }
+                        out.push(best.unwrap_or(Value::Null));
                     }
                 }
             }

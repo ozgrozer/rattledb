@@ -224,7 +224,9 @@ impl Database {
             | Plan::SelectIndexOrder { .. }
             | Plan::SelectJoin { .. }
             | Plan::SelectGroupBy { .. }
-            | Plan::SelectFullScan { .. } => exec_select_plan(&self.tables, &stmt.plan, params),
+            | Plan::SelectFullScan { .. }
+            | Plan::SelectNoFrom { .. }
+            | Plan::SelectExprScan { .. } => exec_select_plan(&self.tables, &stmt.plan, params),
             Plan::UpdatePointPkInt {
                 table_idx,
                 table_name,

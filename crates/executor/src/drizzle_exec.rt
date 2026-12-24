@@ -15,7 +15,7 @@ use sql_parser::{
 use storage::{DurabilityMode, WalRecordKind};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, TableSchema, UndoEntry, Value};
 use crate::engine::Database;
-use crate::eval::{cmp_values, eval_bool_expr, eval_static_expr, eval_value_expr, exec_select_plan};
+use crate::eval::{cmp_values, eval_binary_value, eval_bool_expr, eval_cast_value, eval_scalar_fn, eval_static_expr, eval_value_expr, exec_select_plan, value_is_truthy};
 use crate::plan::bind_statement;
 use crate::wal_codec;
 
@@ -116,6 +116,13 @@ fn returning_plan(
                 names.push(table.schema.columns[ci].name.clone());
                 cols.push(ci);
             }
+            SelectItem::Expr { alias, raw, .. } => {
+                names.push(match alias {
+                    Some(a) => a.clone(),
+                    None => raw.clone(),
+                });
+                cols.push(usize::MAX);
+            }
             SelectItem::Aggregate { .. } => {
                 return Err("aggregates are not allowed in RETURNING".to_string());
             }
@@ -125,14 +132,40 @@ fn returning_plan(
     Ok((names, cols))
 }
 
-fn project_row(full_row: &[Value], proj_cols: &[usize]) -> Row {
-    let mut out = Vec::with_capacity(proj_cols.len());
+fn project_returning_row(
+    table: &Table,
+    full_row: &[Value],
+    items: &[SelectItem],
+    params: &[ParamVal],
+) -> Result<Row, String> {
+    let mut out = Vec::new();
     let mut i = 0;
-    while i < proj_cols.len() {
-        out.push(full_row[proj_cols[i]].clone());
+    while i < items.len() {
+        match &items[i] {
+            SelectItem::Wildcard | SelectItem::TableWildcard(_) => {
+                let mut c = 0;
+                while c < full_row.len() {
+                    out.push(full_row[c].clone());
+                    c += 1;
+                }
+            }
+            SelectItem::Column(name) | SelectItem::QualifiedColumn { column: name, .. } => {
+                let ci = table
+                    .schema
+                    .col_index(name)
+                    .ok_or_else(|| format!("no such column in RETURNING: {}", name))?;
+                out.push(full_row[ci].clone());
+            }
+            SelectItem::Expr { expr, .. } => {
+                out.push(eval_conflict_expr(table, full_row, full_row, expr, params)?);
+            }
+            SelectItem::Aggregate { .. } => {
+                return Err("aggregates are not allowed in RETURNING".to_string());
+            }
+        }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 /// Evaluate an expression in ON CONFLICT DO UPDATE context, where
@@ -183,69 +216,49 @@ fn eval_conflict_expr(
                 _ => Err("cannot negate non-numeric value".to_string()),
             }
         }
+        Expr::Literal(Literal::Blob(b)) => Ok(Value::Blob(b.clone())),
         Expr::Binary { left, op, right } => {
             let lv = eval_conflict_expr(table, existing_row, excluded_row, left, params)?;
             let rv = eval_conflict_expr(table, existing_row, excluded_row, right, params)?;
-            match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => match (&lv, &rv) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::Integer(a), Value::Integer(b)) => match op {
-                        BinOp::Add => Ok(Value::Integer(a.wrapping_add(*b))),
-                        BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(*b))),
-                        BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(*b))),
-                        BinOp::Div => {
-                            if *b == 0 {
-                                Ok(Value::Null)
-                            } else {
-                                Ok(Value::Integer(a / b))
-                            }
-                        }
-                        _ => Ok(Value::Null),
-                    },
-                    _ => {
-                        let a = lv.as_f64().unwrap_or(0.0);
-                        let b = rv.as_f64().unwrap_or(0.0);
-                        match op {
-                            BinOp::Add => Ok(Value::Real(a + b)),
-                            BinOp::Sub => Ok(Value::Real(a - b)),
-                            BinOp::Mul => Ok(Value::Real(a * b)),
-                            BinOp::Div => {
-                                if b == 0.0 {
-                                    Ok(Value::Null)
-                                } else {
-                                    Ok(Value::Real(a / b))
-                                }
-                            }
-                            _ => Ok(Value::Null),
-                        }
+            eval_binary_value(lv, *op, rv)
+        }
+        Expr::Function { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            let mut i = 0;
+            while i < args.len() {
+                vals.push(eval_conflict_expr(table, existing_row, excluded_row, &args[i], params)?);
+                i += 1;
+            }
+            eval_scalar_fn(name, vals)
+        }
+        Expr::Cast { expr, data_type } => {
+            let v = eval_conflict_expr(table, existing_row, excluded_row, expr, params)?;
+            Ok(eval_cast_value(v, data_type.clone()))
+        }
+        Expr::Case { operand, when_then, else_expr } => {
+            let op_val = match operand {
+                Some(op) => Some(eval_conflict_expr(table, existing_row, excluded_row, op, params)?),
+                None => None,
+            };
+            let mut i = 0;
+            while i < when_then.len() {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let wv = eval_conflict_expr(table, existing_row, excluded_row, &when_then[i].0, params)?;
+                        !matches!(ov, Value::Null)
+                            && !matches!(wv, Value::Null)
+                            && cmp_values(ov, &wv) == std::cmp::Ordering::Equal
                     }
-                },
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
-                        return Ok(Value::Integer(0));
-                    }
-                    let ord = cmp_values(&lv, &rv);
-                    let b = match op {
-                        BinOp::Eq => ord == std::cmp::Ordering::Equal,
-                        BinOp::Ne => ord != std::cmp::Ordering::Equal,
-                        BinOp::Lt => ord == std::cmp::Ordering::Less,
-                        BinOp::Le => ord != std::cmp::Ordering::Greater,
-                        BinOp::Gt => ord == std::cmp::Ordering::Greater,
-                        BinOp::Ge => ord != std::cmp::Ordering::Less,
-                        _ => false,
-                    };
-                    Ok(Value::Integer(if b { 1 } else { 0 }))
+                    None => value_is_truthy(&eval_conflict_expr(table, existing_row, excluded_row, &when_then[i].0, params)?),
+                };
+                if matched {
+                    return eval_conflict_expr(table, existing_row, excluded_row, &when_then[i].1, params);
                 }
-                BinOp::And => {
-                    let a = lv.as_i64().unwrap_or(0) != 0;
-                    let b = rv.as_i64().unwrap_or(0) != 0;
-                    Ok(Value::Integer(if a && b { 1 } else { 0 }))
-                }
-                BinOp::Or => {
-                    let a = lv.as_i64().unwrap_or(0) != 0;
-                    let b = rv.as_i64().unwrap_or(0) != 0;
-                    Ok(Value::Integer(if a || b { 1 } else { 0 }))
-                }
+                i += 1;
+            }
+            match else_expr {
+                Some(el) => eval_conflict_expr(table, existing_row, excluded_row, el, params),
+                None => Ok(Value::Null),
             }
         }
         _ => eval_static_expr(expr, params),
@@ -539,7 +552,7 @@ pub fn exec_insert_ext(
                         }
                         total_changes += 1;
                         if !ret_cols.is_empty() {
-                            ret_rows.push(project_row(&updated_row, &ret_cols));
+                            ret_rows.push(project_returning_row(db.table_ref(table_idx)?, &updated_row, &ins.returning, params)?);
                         }
                         ri += 1;
                         continue;
@@ -578,7 +591,7 @@ pub fn exec_insert_ext(
         db.last_insert_rowid = pk;
         total_changes += 1;
         if !ret_cols.is_empty() {
-            ret_rows.push(project_row(&inserted_row, &ret_cols));
+            ret_rows.push(project_returning_row(db.table_ref(table_idx)?, &inserted_row, &ins.returning, params)?);
         }
 
         ri += 1;
@@ -696,7 +709,7 @@ pub fn exec_update_returning(
                 .append(WalRecordKind::Update, &payload)
                 .map_err(|e| format!("wal append error: {:?}", e))?;
         }
-        ret_rows.push(project_row(&updated_row, &ret_cols));
+        ret_rows.push(project_returning_row(db.table_ref(table_idx)?, &updated_row, &upd.returning, params)?);
         changed += 1;
         i += 1;
     }
@@ -751,7 +764,7 @@ pub fn exec_delete_returning(
     let mut i = 0;
     while i < targets.len() {
         let (slot, pk, ref old_row) = targets[i];
-        ret_rows.push(project_row(old_row, &ret_cols));
+        ret_rows.push(project_returning_row(db.table_ref(table_idx)?, old_row, &del.returning, params)?);
         {
             let table = db.table_mut(table_idx)?;
             table.index_remove_slot(slot);

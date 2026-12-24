@@ -3,7 +3,7 @@
 use sql_parser::{BinOp, Expr, JoinKind, Literal, OrderBy, SelectItem};
 use crate::agg::{exec_group_by_rows, hash_value};
 use crate::catalog::{ParamVal, QueryResult, Row, Table, Value};
-use crate::eval::{apply_offset_limit, cmp_values, deduplicate_rows, like_match};
+use crate::eval::{apply_offset_limit, cmp_values, deduplicate_rows, eval_binary_value, eval_cast_value, eval_scalar_fn, expr_contains_aggregate, like_match, value_is_truthy};
 use crate::plan::{BoundJoin, table_ref};
 
 #[derive(Debug, Clone)]
@@ -165,7 +165,7 @@ fn resolve_expr_in_right(table: &Table, alias: &str, expr: &Expr) -> Option<usiz
 
 pub fn eval_row_value_expr(
     schema: &CombinedSchema,
-    row: &Row,
+    row: &[Value],
     expr: &Expr,
     params: &[ParamVal],
 ) -> Result<Value, String> {
@@ -174,6 +174,8 @@ pub fn eval_row_value_expr(
         Expr::Literal(Literal::Integer(v)) => Ok(Value::Integer(*v)),
         Expr::Literal(Literal::Real(v)) => Ok(Value::Real(*v)),
         Expr::Literal(Literal::Text(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Blob(b)) => Ok(Value::Blob(b.clone())),
+        Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
                 return Err(format!("missing parameter ?{}", idx + 1));
@@ -189,123 +191,124 @@ pub fn eval_row_value_expr(
             Ok(row[ci].clone())
         }
         Expr::UnaryNeg(inner) => match eval_row_value_expr(schema, row, inner, params)? {
+            Value::Null => Ok(Value::Null),
             Value::Integer(v) => Ok(Value::Integer(-v)),
             Value::Real(v) => Ok(Value::Real(-v)),
-            Value::Null => Ok(Value::Null),
             _ => Err("cannot negate non-numeric value".to_string()),
         },
-        Expr::Binary { left, op, right } => {
-            let lv = eval_row_value_expr(schema, row, left, params)?;
-            let rv = eval_row_value_expr(schema, row, right, params)?;
-            if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
-                return Ok(Value::Null);
-            }
-            match (lv, rv) {
-                (Value::Integer(a), Value::Integer(b)) => match op {
-                    BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
-                    BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
-                    BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
-                    BinOp::Div => {
-                        if b == 0 { Err("division by zero".to_string()) } else { Ok(Value::Integer(a / b)) }
-                    }
-                    _ => Err("invalid arithmetic operator".to_string()),
-                },
-                (a, b) => {
-                    let fa = a.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    let fb = b.as_f64().ok_or_else(|| "non-numeric operand".to_string())?;
-                    match op {
-                        BinOp::Add => Ok(Value::Real(fa + fb)),
-                        BinOp::Sub => Ok(Value::Real(fa - fb)),
-                        BinOp::Mul => Ok(Value::Real(fa * fb)),
-                        BinOp::Div => Ok(Value::Real(fa / fb)),
-                        _ => Err("invalid arithmetic operator".to_string()),
-                    }
-                }
-            }
-        }
-        _ => Err("invalid row value expression".to_string()),
-    }
-}
-
-pub fn eval_row_bool_expr(
-    schema: &CombinedSchema,
-    row: &Row,
-    expr: &Expr,
-    params: &[ParamVal],
-) -> Result<bool, String> {
-    match expr {
-        Expr::Not(inner) => Ok(!eval_row_bool_expr(schema, row, inner, params)?),
+        Expr::Not(inner) => match eval_row_value_expr(schema, row, inner, params)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(Value::Integer(if value_is_truthy(&v) { 0 } else { 1 })),
+        },
         Expr::IsNull { expr, negated } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
             let is_n = matches!(v, Value::Null);
-            Ok(if *negated { !is_n } else { is_n })
+            let res = if *negated { !is_n } else { is_n };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
         }
         Expr::InList { expr, list, negated } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
             if matches!(v, Value::Null) {
-                return Ok(false);
+                return Ok(Value::Null);
             }
             let mut found = false;
+            let mut saw_null = false;
             let mut i = 0;
             while i < list.len() {
                 let item = eval_row_value_expr(schema, row, &list[i], params)?;
-                if !matches!(item, Value::Null) && cmp_values(&v, &item) == std::cmp::Ordering::Equal {
+                if matches!(item, Value::Null) {
+                    saw_null = true;
+                } else if cmp_values(&v, &item) == std::cmp::Ordering::Equal {
                     found = true;
                     break;
                 }
                 i += 1;
             }
-            Ok(if *negated { !found } else { found })
+            if found {
+                Ok(Value::Integer(if *negated { 0 } else { 1 }))
+            } else if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Integer(if *negated { 1 } else { 0 }))
+            }
         }
         Expr::Like { expr, pattern, negated } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
             let p = eval_row_value_expr(schema, row, pattern, params)?;
-            match (v, p) {
-                (Value::Text(s), Value::Text(pat)) => {
-                    let matched = like_match(&s, &pat);
-                    Ok(if *negated { !matched } else { matched })
-                }
-                _ => Ok(false),
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(Value::Null);
             }
+            let matched = like_match(&v.display_string(), &p.display_string());
+            let res = if *negated { !matched } else { matched };
+            Ok(Value::Integer(if res { 1 } else { 0 }))
         }
         Expr::Between { expr, low, high } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
             let lo = eval_row_value_expr(schema, row, low, params)?;
             let hi = eval_row_value_expr(schema, row, high, params)?;
             if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
-                return Ok(false);
+                return Ok(Value::Null);
             }
-            Ok(cmp_values(&v, &lo) != std::cmp::Ordering::Less
-                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater)
+            let res = cmp_values(&v, &lo) != std::cmp::Ordering::Less
+                && cmp_values(&v, &hi) != std::cmp::Ordering::Greater;
+            Ok(Value::Integer(if res { 1 } else { 0 }))
         }
-        Expr::Binary { left, op, right } => match op {
-            BinOp::And => Ok(eval_row_bool_expr(schema, row, left, params)?
-                && eval_row_bool_expr(schema, row, right, params)?),
-            BinOp::Or => Ok(eval_row_bool_expr(schema, row, left, params)?
-                || eval_row_bool_expr(schema, row, right, params)?),
-            _ => {
-                let lv = eval_row_value_expr(schema, row, left, params)?;
-                let rv = eval_row_value_expr(schema, row, right, params)?;
-                if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
-                    return Ok(false);
-                }
-                let ord = cmp_values(&lv, &rv);
-                Ok(match op {
-                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
-                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
-                    BinOp::Lt => ord == std::cmp::Ordering::Less,
-                    BinOp::Le => ord != std::cmp::Ordering::Greater,
-                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
-                    BinOp::Ge => ord != std::cmp::Ordering::Less,
-                    _ => false,
-                })
+        Expr::Binary { left, op, right } => {
+            let lv = eval_row_value_expr(schema, row, left, params)?;
+            let rv = eval_row_value_expr(schema, row, right, params)?;
+            eval_binary_value(lv, *op, rv)
+        }
+        Expr::Function { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            let mut i = 0;
+            while i < args.len() {
+                vals.push(eval_row_value_expr(schema, row, &args[i], params)?);
+                i += 1;
             }
-        },
-        _ => {
+            eval_scalar_fn(name, vals)
+        }
+        Expr::Cast { expr, data_type } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
-            Ok(v.as_i64().unwrap_or(0) != 0)
+            Ok(eval_cast_value(v, data_type.clone()))
         }
+        Expr::Case { operand, when_then, else_expr } => {
+            let op_val = match operand {
+                Some(op) => Some(eval_row_value_expr(schema, row, op, params)?),
+                None => None,
+            };
+            let mut i = 0;
+            while i < when_then.len() {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let wv = eval_row_value_expr(schema, row, &when_then[i].0, params)?;
+                        !matches!(ov, Value::Null)
+                            && !matches!(wv, Value::Null)
+                            && cmp_values(ov, &wv) == std::cmp::Ordering::Equal
+                    }
+                    None => value_is_truthy(&eval_row_value_expr(schema, row, &when_then[i].0, params)?),
+                };
+                if matched {
+                    return eval_row_value_expr(schema, row, &when_then[i].1, params);
+                }
+                i += 1;
+            }
+            match else_expr {
+                Some(el) => eval_row_value_expr(schema, row, el, params),
+                None => Ok(Value::Null),
+            }
+        }
+        _ => Err("unsupported expression in row evaluation".to_string()),
     }
+}
+
+pub fn eval_row_bool_expr(
+    schema: &CombinedSchema,
+    row: &[Value],
+    expr: &Expr,
+    params: &[ParamVal],
+) -> Result<bool, String> {
+    let v = eval_row_value_expr(schema, row, expr, params)?;
+    Ok(value_is_truthy(&v))
 }
 
 pub fn exec_join_plan(
@@ -317,7 +320,7 @@ pub fn exec_join_plan(
     selection: &Option<Expr>,
     group_by: &[Expr],
     having: &Option<Expr>,
-    order_by: &Option<OrderBy>,
+    order_by: &[OrderBy],
     limit: Option<usize>,
     offset: Option<usize>,
     distinct: bool,
@@ -459,9 +462,10 @@ pub fn exec_join_plan(
     let mut has_agg = false;
     let mut ii = 0;
     while ii < items.len() {
-        if matches!(items[ii], SelectItem::Aggregate { .. }) {
-            has_agg = true;
-            break;
+        match &items[ii] {
+            SelectItem::Aggregate { .. } => { has_agg = true; break; }
+            SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr) => { has_agg = true; break; }
+            _ => {}
         }
         ii += 1;
     }
@@ -480,24 +484,14 @@ pub fn exec_join_plan(
         );
     }
 
-    if let Some(ob) = order_by {
-        let ocol = schema.resolve_col(ob.table.as_deref(), &ob.column)?;
-        let desc = ob.desc;
-        current_rows.sort_by(|a, b| {
-            let ord = cmp_values(&a[ocol], &b[ocol]);
-            if desc { ord.reverse() } else { ord }
-        });
-    }
-
-    let mut proj_cols: Vec<usize> = Vec::new();
     let mut col_names: Vec<String> = Vec::new();
+    let mut alias_exprs: Vec<(String, Expr)> = Vec::new();
     let mut p = 0;
     while p < items.len() {
         match &items[p] {
             SelectItem::Wildcard => {
                 let mut c = 0;
                 while c < schema.col_names.len() {
-                    proj_cols.push(c);
                     col_names.push(schema.col_names[c].clone());
                     c += 1;
                 }
@@ -506,34 +500,126 @@ pub fn exec_join_plan(
                 let (start, end) = schema.table_col_range(tq)?;
                 let mut c = start;
                 while c < end {
-                    proj_cols.push(c);
                     col_names.push(schema.col_names[c].clone());
                     c += 1;
                 }
             }
             SelectItem::Column(name) => {
                 let ci = schema.resolve_col(None, name)?;
-                proj_cols.push(ci);
                 col_names.push(schema.col_names[ci].clone());
             }
             SelectItem::QualifiedColumn { table, column } => {
                 let ci = schema.resolve_col(Some(table), column)?;
-                proj_cols.push(ci);
-                col_names.push(format!("{}.{}", table, column));
+                col_names.push(schema.col_names[ci].clone());
+            }
+            SelectItem::Expr { expr, alias, raw } => {
+                let cname = match alias {
+                    Some(a) => {
+                        alias_exprs.push((a.to_ascii_lowercase(), expr.clone()));
+                        a.clone()
+                    }
+                    None => raw.clone(),
+                };
+                col_names.push(cname);
             }
             SelectItem::Aggregate { .. } => {}
         }
         p += 1;
     }
 
+    if !order_by.is_empty() {
+        let mut keyed: Vec<(Row, Vec<Value>)> = Vec::with_capacity(current_rows.len());
+        let mut r = 0;
+        while r < current_rows.len() {
+            let mut keys = Vec::with_capacity(order_by.len());
+            let mut o = 0;
+            while o < order_by.len() {
+                let ob = &order_by[o];
+                let kv = if let Some(ref e) = ob.expr {
+                    eval_row_value_expr(&schema, &current_rows[r], e, params)?
+                } else {
+                    match schema.resolve_col(ob.table.as_deref(), &ob.column) {
+                        Ok(ci) => current_rows[r][ci].clone(),
+                        Err(e) => {
+                            let low = ob.column.to_ascii_lowercase();
+                            let mut found: Option<Value> = None;
+                            let mut a = 0;
+                            while a < alias_exprs.len() {
+                                if alias_exprs[a].0 == low {
+                                    found = Some(eval_row_value_expr(&schema, &current_rows[r], &alias_exprs[a].1, params)?);
+                                    break;
+                                }
+                                a += 1;
+                            }
+                            match found {
+                                Some(v) => v,
+                                None => return Err(e),
+                            }
+                        }
+                    }
+                };
+                keys.push(kv);
+                o += 1;
+            }
+            keyed.push((current_rows[r].clone(), keys));
+            r += 1;
+        }
+        keyed.sort_by(|a, b| {
+            let mut o = 0;
+            while o < order_by.len() {
+                let ord = cmp_values(&a.1[o], &b.1[o]);
+                let ord = if order_by[o].desc { ord.reverse() } else { ord };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                o += 1;
+            }
+            std::cmp::Ordering::Equal
+        });
+        current_rows.clear();
+        let mut r2 = 0;
+        while r2 < keyed.len() {
+            current_rows.push(keyed[r2].0.clone());
+            r2 += 1;
+        }
+    }
+
     let mut out_rows = Vec::with_capacity(current_rows.len());
     let mut r = 0;
     while r < current_rows.len() {
-        let mut out = Vec::with_capacity(proj_cols.len());
-        let mut c = 0;
-        while c < proj_cols.len() {
-            out.push(current_rows[r][proj_cols[c]].clone());
-            c += 1;
+        let mut out = Vec::with_capacity(col_names.len());
+        let mut p2 = 0;
+        while p2 < items.len() {
+            match &items[p2] {
+                SelectItem::Wildcard => {
+                    let mut c = 0;
+                    while c < schema.col_names.len() {
+                        out.push(current_rows[r][c].clone());
+                        c += 1;
+                    }
+                }
+                SelectItem::TableWildcard(tq) => {
+                    let (start, end) = schema.table_col_range(tq)?;
+                    let mut c = start;
+                    while c < end {
+                        out.push(current_rows[r][c].clone());
+                        c += 1;
+                    }
+                }
+                SelectItem::Column(name) => {
+                    let ci = schema.resolve_col(None, name)?;
+                    out.push(current_rows[r][ci].clone());
+                }
+                SelectItem::QualifiedColumn { table, column } => {
+                    let ci = schema.resolve_col(Some(table), column)?;
+                    out.push(current_rows[r][ci].clone());
+                }
+                SelectItem::Expr { expr, .. } => {
+                    out.push(eval_row_value_expr(&schema, &current_rows[r], expr, params)?);
+                }
+                SelectItem::Aggregate { .. } => {}
+            }
+            p2 += 1;
         }
         out_rows.push(out);
         r += 1;

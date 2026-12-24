@@ -166,7 +166,7 @@ pub enum Plan {
         selection: Option<Expr>,
         group_by: Vec<Expr>,
         having: Option<Expr>,
-        order_by: Option<OrderBy>,
+        order_by: Vec<OrderBy>,
         limit: Option<usize>,
         offset: Option<usize>,
         distinct: bool,
@@ -178,7 +178,7 @@ pub enum Plan {
         selection: Option<Expr>,
         group_by: Vec<Expr>,
         having: Option<Expr>,
-        order_by: Option<OrderBy>,
+        order_by: Vec<OrderBy>,
         limit: Option<usize>,
         offset: Option<usize>,
         distinct: bool,
@@ -189,6 +189,18 @@ pub enum Plan {
         col_names: Vec<String>,
         selection: Option<Expr>,
         order_by: Option<(usize, bool)>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        distinct: bool,
+    },
+    SelectNoFrom {
+        items: Vec<SelectItem>,
+    },
+    SelectExprScan {
+        table_idx: usize,
+        items: Vec<SelectItem>,
+        selection: Option<Expr>,
+        order_by: Vec<OrderBy>,
         limit: Option<usize>,
         offset: Option<usize>,
         distinct: bool,
@@ -347,6 +359,9 @@ fn bind_select(
     table_names: &HashMap<String, usize>,
     sel: SelectStmt,
 ) -> Result<Plan, String> {
+    if sel.table.is_empty() {
+        return Ok(Plan::SelectNoFrom { items: sel.items });
+    }
     if sel.table.eq_ignore_ascii_case("sqlite_master") || sel.table.eq_ignore_ascii_case("sqlite_schema") {
         return Ok(Plan::SelectSqliteMaster(sel));
     }
@@ -411,40 +426,71 @@ fn bind_select(
 
     // Check if this is an aggregate query
     let mut has_agg = false;
+    let mut has_expr_item = false;
     let mut i = 0;
     while i < sel.items.len() {
-        if let SelectItem::Aggregate { .. } = sel.items[i] {
-            has_agg = true;
-            break;
+        match &sel.items[i] {
+            SelectItem::Aggregate { .. } => { has_agg = true; }
+            SelectItem::Expr { expr, .. } => {
+                has_expr_item = true;
+                if crate::eval::expr_contains_aggregate(expr) {
+                    has_agg = true;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
     if has_agg {
+        // If any item is an expression (e.g. count(*) * 2), or there's ORDER BY/LIMIT/OFFSET/DISTINCT,
+        // route through SelectGroupBy with empty group_by (handles arbitrary expressions over aggregates).
+        let mut all_simple_aggs = !has_expr_item && sel.order_by.is_empty() && sel.limit.is_none() && sel.offset.is_none() && !sel.distinct;
+        if all_simple_aggs {
+            let mut j = 0;
+            while j < sel.items.len() {
+                if !matches!(sel.items[j], SelectItem::Aggregate { .. }) {
+                    all_simple_aggs = false;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if !all_simple_aggs {
+            return Ok(Plan::SelectGroupBy {
+                table_idx,
+                table_alias: sel.table_alias,
+                items: sel.items,
+                selection: sel.selection,
+                group_by: sel.group_by,
+                having: sel.having,
+                order_by: sel.order_by,
+                limit: sel.limit,
+                offset: sel.offset,
+                distinct: sel.distinct,
+            });
+        }
         let mut aggs = Vec::with_capacity(sel.items.len());
         let mut j = 0;
         while j < sel.items.len() {
-            match &sel.items[j] {
-                SelectItem::Aggregate { func, table: _, col } => {
-                    let col_idx = match col {
-                        Some(c) => Some(
-                            table
-                                .schema
-                                .col_index(c)
-                                .ok_or_else(|| format!("no such column: {}", c))?,
-                        ),
-                        None => None,
-                    };
-                    let label = match col {
-                        Some(c) => format!("{:?}({})", func, c),
-                        None => "COUNT(*)".to_string(),
-                    };
-                    aggs.push(BoundAgg {
-                        func: *func,
-                        col: col_idx,
-                        name: label,
-                    });
-                }
-                _ => return Err("cannot mix aggregates and plain columns without GROUP BY".to_string()),
+            if let SelectItem::Aggregate { func, table: _, col, alias, raw } = &sel.items[j] {
+                let col_idx = match col {
+                    Some(c) => Some(
+                        table
+                            .schema
+                            .col_index(c)
+                            .ok_or_else(|| format!("no such column: {}", c))?,
+                    ),
+                    None => None,
+                };
+                let label = match alias {
+                    Some(a) => a.clone(),
+                    None => raw.clone(),
+                };
+                aggs.push(BoundAgg {
+                    func: *func,
+                    col: col_idx,
+                    name: label,
+                });
             }
             j += 1;
         }
@@ -452,6 +498,24 @@ fn bind_select(
             table_idx,
             aggs,
             selection: sel.selection,
+        });
+    }
+
+    // If any item is an expression/alias, or ORDER BY has >1 key or an expression, use SelectExprScan
+    let needs_expr_scan = has_expr_item
+        || sel.order_by.len() > 1
+        || (sel.order_by.len() == 1
+            && (sel.order_by[0].expr.is_some()
+                || table.schema.col_index(&sel.order_by[0].column).is_none()));
+    if needs_expr_scan {
+        return Ok(Plan::SelectExprScan {
+            table_idx,
+            items: sel.items,
+            selection: sel.selection,
+            order_by: sel.order_by,
+            limit: sel.limit,
+            offset: sel.offset,
+            distinct: sel.distinct,
         });
     }
 
@@ -493,20 +557,20 @@ fn bind_select(
                 proj_cols.push(ci);
                 col_names.push(table.schema.columns[ci].name.clone());
             }
-            SelectItem::Aggregate { .. } => {}
+            SelectItem::Aggregate { .. } | SelectItem::Expr { .. } => {}
         }
         k += 1;
     }
 
-    let order_bound: Option<(usize, bool)> = match sel.order_by {
-        Some(OrderBy { table: _, column, desc }) => {
-            let ci = table
-                .schema
-                .col_index(&column)
-                .ok_or_else(|| format!("no such column in ORDER BY: {}", column))?;
-            Some((ci, desc))
-        }
-        None => None,
+    let order_bound: Option<(usize, bool)> = if sel.order_by.len() == 1 {
+        let ob = &sel.order_by[0];
+        let ci = table
+            .schema
+            .col_index(&ob.column)
+            .ok_or_else(|| format!("no such column in ORDER BY: {}", ob.column))?;
+        Some((ci, ob.desc))
+    } else {
+        None
     };
 
     // Fast path 1: ORDER BY int_col [ASC|DESC] LIMIT K with no WHERE/DISTINCT/OFFSET
@@ -824,6 +888,7 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
                 let kind = match bj.kind {
                     JoinKind::Inner => "INNER JOIN",
                     JoinKind::Left => "LEFT JOIN",
+                    JoinKind::Cross => "CROSS JOIN",
                 };
                 lines.push(format!("{} {} {}", algo, kind, bj.table_name));
                 j += 1;
@@ -834,7 +899,7 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
             if having.is_some() {
                 lines.push("FILTER HAVING".to_string());
             }
-            if order_by.is_some() {
+            if !order_by.is_empty() {
                 lines.push("USE TEMP B-TREE FOR ORDER BY".to_string());
             }
             if *distinct {
@@ -848,12 +913,19 @@ pub fn explain_plan(tables: &[Option<Table>], plan: &Plan) -> QueryResult {
             if having.is_some() {
                 lines.push("FILTER HAVING".to_string());
             }
-            if order_by.is_some() {
+            if !order_by.is_empty() {
                 lines.push("USE TEMP B-TREE FOR ORDER BY".to_string());
             }
             if *distinct {
                 lines.push("DEDUPLICATE DISTINCT ROWS".to_string());
             }
+        }
+        Plan::SelectNoFrom { .. } => {
+            lines.push("SCAN CONSTANT ROW".to_string());
+        }
+        Plan::SelectExprScan { table_idx, .. } => {
+            let tname = tables.get(*table_idx).and_then(|t| t.as_ref()).map(|t| t.schema.name.as_str()).unwrap_or("?");
+            lines.push(format!("SCAN TABLE {} (EXPR)", tname));
         }
         Plan::SelectFullScan { table_idx, order_by, distinct, .. } => {
             let tname = table_ref(tables, *table_idx).map(|t| t.schema.name.as_str()).unwrap_or("?");
