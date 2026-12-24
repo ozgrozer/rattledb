@@ -543,7 +543,11 @@ impl Parser {
         let mut target_columns = Vec::new();
         if self.eat(&TokenKind::LParen) {
             loop {
-                target_columns.push(self.expect_ident()?);
+                let mut col = self.expect_ident()?;
+                if self.eat(&TokenKind::Dot) {
+                    col = self.expect_ident()?;
+                }
+                target_columns.push(col);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
