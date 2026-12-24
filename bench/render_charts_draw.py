@@ -287,12 +287,12 @@ def hbar(cv, x, y, w_total, frac, h, c1, c2):
 
 def card1(spec):
     cv = Canvas()
-    wn = (SUM.get("wal_normal") or {}).get("geo")
+    ov = (SUM.get("overall") or {}).get("geo")
     header(cv,
         [("RattleDB", C["rt_deep"], 800), ("  vs  ", C["faint"], 500), ("SQLite " + SQV, C["sq_val"], 800)],
         [("Core SQL Throughput (WAL NORMAL)", C["slate"], 500), ("   ·   ", C["faint"], 500),
          ("100K-row users table", C["ink"], 600), ("   ·   x86-64 Linux   ·   Higher is faster", C["slate"], 500)],
-        hero_spec=(wn, "geomean · WAL NORMAL"))
+        hero_spec=(ov, overall_caption()))
     rows = spec["rows"]
     top, bottom = 206, 832
     cv.card([M, top, W - M, bottom], 26)
