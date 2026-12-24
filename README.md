@@ -30,13 +30,13 @@ against SQLite 3.55.0 compiled with `gcc -O3 -march=native` and prepared stateme
 See [bench/rattledb.json](bench/rattledb.json), [bench/footprint.json](bench/footprint.json), and
 [bench/sqlite-baseline.md](bench/sqlite-baseline.md) for the full numbers.
 
-![RattleDB vs SQLite 3.55.0: core SQL throughput in WAL NORMAL mode](docs/images/x-card-1-overview.png)
+![RattleDB vs SQLite 3.55.0: summary of speed across durability modes, binary size, peak memory, on-disk size, and cold startup](docs/images/x-card-1-summary.png)
 
-![Durability modes: :memory:, WAL NORMAL and WAL FULL](docs/images/x-card-2-modes.png)
+![RattleDB vs SQLite 3.55.0: core SQL throughput in WAL NORMAL mode](docs/images/x-card-2-speed.png)
 
-![Inside RattleDB: built in Rattle, verified contracts, SQLite-style SQL, Drizzle ORM, differential conformance suite](docs/images/x-card-3-stack.png)
+![RattleDB vs SQLite 3.55.0: binary size, peak memory, on-disk size, and cold startup](docs/images/x-card-3-footprint.png)
 
-![RattleDB vs SQLite 3.55.0: binary size, peak memory, on-disk size, and cold startup](docs/images/x-card-4-footprint.png)
+![RattleDB vs SQLite 3.55.0: durability modes :memory:, WAL NORMAL and WAL FULL](docs/images/x-card-4-modes.png)
 
 ## Correctness and verification
 
