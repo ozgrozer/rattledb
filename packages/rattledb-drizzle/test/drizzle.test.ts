@@ -11,6 +11,7 @@ import {
   normalizeRattleDBUrl,
 } from "../src/index.js";
 import { MockRattleDBServer } from "./mock-server.js";
+import { LiveRattleDBServer } from "./live-server.js";
 
 const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -26,11 +27,18 @@ const posts = sqliteTable("posts", {
   title: text("title").notNull(),
 });
 
-let server: MockRattleDBServer;
+const liveBin = process.env.RATTLEDB_BIN;
+let server: MockRattleDBServer | LiveRattleDBServer;
+let mockServer: MockRattleDBServer | null = null;
 let db: ReturnType<typeof drizzle<{ users: typeof users; posts: typeof posts }>>;
 
 before(async () => {
-  server = new MockRattleDBServer();
+  if (liveBin) {
+    server = new LiveRattleDBServer({ bin: liveBin });
+  } else {
+    mockServer = new MockRattleDBServer();
+    server = mockServer;
+  }
   const url = await server.start();
   db = drizzle(url, { schema: { users, posts } });
   await db.run(sql`create table "users" (
@@ -162,10 +170,9 @@ test("db.batch() runs atomically and returns per-statement results", async () =>
   ]);
   assert.equal(inserted[0]!.name, "Edsger");
   assert.equal(all.length, 4);
-  console.log(JSON.stringify({ inserted, all, one, n }));
   assert.equal(one[0]?.email, "edsger@example.com");
   assert.equal(n[0]!.n, 3);
-  assert.ok(server.requests.some((r) => r.path === "/batch"));
+  if (mockServer) assert.ok(mockServer.requests.some((r) => r.path === "/batch"));
 });
 
 test("db.batch() rolls back on error", async () => {
@@ -184,15 +191,17 @@ test("db.batch() rolls back on error", async () => {
 });
 
 test("db.transaction() commits and uses a session", async () => {
-  const before = server.requests.length;
+  const before = mockServer ? mockServer.requests.length : 0;
   const id = await db.transaction(async (tx) => {
     const [u] = await tx.insert(users).values({ name: "Barbara", email: "barbara@example.com" }).returning();
     await tx.insert(posts).values({ userId: u!.id, title: "Liskov" });
     return u!.id;
   });
-  const txReqs = server.requests.slice(before);
-  assert.ok(txReqs.length >= 4);
-  assert.ok(txReqs.every((r) => typeof r.session === "string"));
+  if (mockServer) {
+    const txReqs = mockServer.requests.slice(before);
+    assert.ok(txReqs.length >= 4);
+    assert.ok(txReqs.every((r) => typeof r.session === "string"));
+  }
   const [p] = await db.select().from(posts).where(eq(posts.userId, id));
   assert.equal(p!.title, "Liskov");
 });
@@ -258,7 +267,9 @@ test("connection errors and timeouts are typed", async () => {
 });
 
 test("token auth", async () => {
-  const secured = new MockRattleDBServer({ token: "s3cret" });
+  const secured = liveBin
+    ? new LiveRattleDBServer({ bin: liveBin, token: "s3cret" })
+    : new MockRattleDBServer({ token: "s3cret" });
   const url = await secured.start();
   try {
     await assert.rejects(new RattleDBClient(url).query("select 1"), (e: any) => e.status === 401);
