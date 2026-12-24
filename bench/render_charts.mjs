@@ -155,6 +155,25 @@ const card2 = {
     return { title, desc, items, geo };
   }),
 };
+// Headline speedups for the title-area callouts: geometric mean of RattleDB / SQLite ops/sec.
+function geomeanSummary(modes) {
+  const ratios = [];
+  let complete = true;
+  for (const mode of modes) {
+    const names = new Set([...Object.keys(sq.modes[mode] ?? {}), ...Object.keys(rt.modes[mode] ?? {})]);
+    for (const k of names) {
+      const x = ratio(get(rt, mode, k), get(sq, mode, k));
+      if (x > 0) ratios.push(x); else complete = false;
+    }
+  }
+  const geo = complete && ratios.length ? Math.exp(ratios.reduce((a, x) => a + Math.log(x), 0) / ratios.length) : null;
+  return { geo, pairs: ratios.length, wins: ratios.filter((x) => x > 1.005).length, modes: modes.length };
+}
+const summary = {
+  wal_normal: geomeanSummary(["wal_normal"]),
+  overall: geomeanSummary(MODES.map(([mode]) => mode)),
+};
+
 const card3 = {
   features: [
     { n: "01", title: "Built in Anthropic’s Rattle", desc: "A Rust-like, dependently typed language compiled to native x86-64 Linux machine code.", tags: ["Rattle", "x86-64 Linux"] },
@@ -167,7 +186,7 @@ const card3 = {
 if (missing.length) console.error("warning: missing results (shown as n/a):\n  " + missing.join("\n  "));
 
 mkdirSync(o.out, { recursive: true });
-const spec = { out: path.resolve(o.out), placeholder: PLACEHOLDER, sqlite_version: SQLITE_VERSION, cards: { card1, card2, card3 } };
+const spec = { out: path.resolve(o.out), placeholder: PLACEHOLDER, sqlite_version: SQLITE_VERSION, summary, cards: { card1, card2, card3 } };
 const py = spawnSync(process.env.PYTHON ?? "python3", [path.join(BENCH_DIR, "render_charts_draw.py")], {
   input: JSON.stringify(spec), encoding: "utf8", timeout: 120000,
 });

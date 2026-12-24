@@ -215,7 +215,44 @@ def legend(cv, right, cy):
         cv.gradient_rrect([x - 28, cy - 7, x, cy + 7], 7, a, b)
         x -= 28 + 28
 
-def header(cv, title_parts, subtitle_parts):
+SUM = SPEC.get("summary") or {}
+
+def hero_text(geo):
+    return "n/a" if geo is None else f"{geo:.1f}× faster"
+
+def hero(cv, right, cy, geo, caption):
+    """Title-area headline callout, right-aligned: [ caption ][ 13.1× faster ]. Returns its left edge."""
+    txt = hero_text(geo)
+    ps = 27
+    pw = cv.width(txt, ps, 800) + 52
+    ph = 58
+    x0 = right - pw
+    box = [x0, cy - ph / 2, right, cy + ph / 2]
+    cv.shadow(box, ph / 2, blur=16, alpha=16, dy=5, color=C["rt_deep"])
+    cv.rrect(box, ph / 2, fill=hexrgb(C["rt_tint"]) + (255,), outline=hexrgb("#FCD34D") + (255,), width=1.5)
+    cv.text(((x0 + right) / 2, cy + 1), txt, ps, 800, C["rt_text"], anchor="mm")
+    left = x0
+    if caption:
+        cw = cv.width(caption, 18, 600)
+        cv.text((x0 - 18, cy + 1), caption, 18, 600, C["slate"], anchor="rm")
+        left = x0 - 18 - cw
+    if PH and geo is not None:
+        es = 13
+        ew = cv.width("EXAMPLE", es, 700, spacing=es * 0.08) + es * 1.1
+        eh = es * 1.7
+        ey = cy
+        ex1 = left - 12
+        cv.rrect([ex1 - ew, ey - eh / 2, ex1, ey + eh / 2], eh / 2, fill=hexrgb("#FFFFFF") + (255,), outline=hexrgb("#FCD34D") + (255,), width=1.25)
+        cv.text((ex1 - ew / 2, ey + 0.5), "EXAMPLE", es, 700, "#B45309", anchor="mm", spacing=es * 0.08)
+    return left
+
+def overall_caption():
+    o = SUM.get("overall") or {}
+    if not o.get("pairs"):
+        return "overall geomean"
+    return f"overall geomean · {o['wins']}/{o['pairs']} wins"
+
+def header(cv, title_parts, subtitle_parts, hero_spec=None, legend_on_top=True):
     kicker(cv, M, 44)
     x = M
     for txt, col, wt in title_parts:
@@ -223,8 +260,12 @@ def header(cv, title_parts, subtitle_parts):
     x = M
     for txt, col, wt in subtitle_parts:
         x += cv.text((x, 172), txt, 23, wt, col, anchor="ls")
-    badge(cv, W - M, 40)
-    legend(cv, W - M, 128 if PH else 124)
+    bw = badge(cv, W - M, 40)
+    if legend_on_top:
+        # legend moves up to the kicker row so the title row can hold the headline callout
+        legend(cv, W - M - (bw + 28 if bw else 0), 60)
+    if hero_spec:
+        hero(cv, W - M, 124, *hero_spec)
 
 def footer(cv):
     y = 856
@@ -246,10 +287,12 @@ def hbar(cv, x, y, w_total, frac, h, c1, c2):
 
 def card1(spec):
     cv = Canvas()
+    wn = (SUM.get("wal_normal") or {}).get("geo")
     header(cv,
-        [("RattleDB", C["ink"], 800), ("  vs  ", C["faint"], 500), ("SQLite " + SQV, C["slate"], 800)],
+        [("RattleDB", C["rt_deep"], 800), ("  vs  ", C["faint"], 500), ("SQLite " + SQV, C["sq_val"], 800)],
         [("Core SQL Throughput (WAL NORMAL)", C["slate"], 500), ("   ·   ", C["faint"], 500),
-         ("100K-row users table", C["ink"], 600), ("   ·   x86-64 Linux   ·   Higher is faster", C["slate"], 500)])
+         ("100K-row users table", C["ink"], 600), ("   ·   x86-64 Linux   ·   Higher is faster", C["slate"], 500)],
+        hero_spec=(wn, "geomean · WAL NORMAL"))
     rows = spec["rows"]
     top, bottom = 206, 832
     cv.card([M, top, W - M, bottom], 26)
@@ -287,11 +330,13 @@ def card1(spec):
 
 def card2(spec):
     cv = Canvas()
+    ov = (SUM.get("overall") or {}).get("geo")
     header(cv,
         [("Durability Modes", C["ink"], 800)],
-        [("RattleDB vs SQLite " + SQV, C["slate"], 600), ("   ·   ", C["faint"], 500), (":memory:", C["ink"], 600), (" vs ", C["slate"], 500),
+        [("RattleDB", C["rt_deep"], 700), (" vs SQLite " + SQV, C["sq_val"], 600), ("   ·   ", C["faint"], 500), (":memory:", C["ink"], 600), (" vs ", C["slate"], 500),
          ("WAL NORMAL", C["ink"], 600), (" vs ", C["slate"], 500), ("WAL FULL", C["ink"], 600),
-         ("   ·   100K-row users table   ·   Higher is faster", C["slate"], 500)])
+         ("   ·   100K-row users table   ·   Higher is faster", C["slate"], 500)],
+        hero_spec=(ov, overall_caption()))
     cols = spec["modes"]
     top, bottom = 206, 832
     gap = 24
@@ -392,7 +437,11 @@ def tag(cv, x, cy, t, idx=None):
 def card3(spec):
     cv = Canvas()
     kicker(cv, M, 44)
-    cv.text((M, 132), "Inside RattleDB", 56, 800, C["ink"], anchor="ls")
+    x = M
+    x += cv.text((x, 132), "Inside ", 56, 800, C["ink"], anchor="ls")
+    cv.text((x, 132), "RattleDB", 56, 800, C["rt_deep"], anchor="ls")
+    badge(cv, W - M, 40)
+    hero(cv, W - M, 124, (SUM.get("overall") or {}).get("geo"), overall_caption())
     x = M
     for txt, col, wt in [("Formally verified embedded SQL", C["slate"], 500), ("   ·   written in ", C["slate"], 500),
                          ("Anthropic’s Rattle", C["ink"], 600), ("   ·   compared against ", C["slate"], 500),
