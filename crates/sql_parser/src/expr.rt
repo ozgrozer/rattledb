@@ -1,6 +1,6 @@
 // Recursive-descent SQL expression parser for RattleDB.
 
-use crate::ast::{AggFunc, BinOp, Expr, Literal, ParseError};
+use crate::ast::{AggFunc, BinOp, DataType, Expr, Literal, ParseError};
 use crate::lexer::TokenKind;
 use crate::parser::Parser;
 
@@ -164,16 +164,17 @@ impl Parser {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_concat()?;
         loop {
             let op = match self.peek() {
                 TokenKind::Star => Some(BinOp::Mul),
                 TokenKind::Slash => Some(BinOp::Div),
+                TokenKind::Percent => Some(BinOp::Mod),
                 _ => None,
             };
             if let Some(op) = op {
                 self.advance();
-                let right = self.parse_unary()?;
+                let right = self.parse_concat()?;
                 left = Expr::Binary {
                     left: Box::new(left),
                     op,
@@ -186,10 +187,25 @@ impl Parser {
         Ok(left)
     }
 
+    fn parse_concat(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_unary()?;
+        while self.eat(&TokenKind::Concat) {
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Concat,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         if self.eat(&TokenKind::Minus) {
             let inner = self.parse_unary()?;
             Ok(Expr::UnaryNeg(Box::new(inner)))
+        } else if self.eat(&TokenKind::Plus) {
+            self.parse_unary()
         } else {
             self.parse_primary()
         }
@@ -209,6 +225,10 @@ impl Parser {
             TokenKind::StrLit(s) => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Text(s)))
+            }
+            TokenKind::BlobLit(b) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Blob(b)))
             }
             TokenKind::Null => {
                 self.advance();
@@ -266,9 +286,74 @@ impl Parser {
                 let (func, table, col) = self.parse_agg_args(AggFunc::Max, AggFunc::Max)?;
                 Ok(Expr::Aggregate { func, table, col })
             }
+            TokenKind::Total if *self.peek_next() == TokenKind::LParen => {
+                let (func, table, col) = self.parse_agg_args(AggFunc::Total, AggFunc::Total)?;
+                Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Case => {
+                self.advance();
+                let operand = if *self.peek() != TokenKind::When {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                let mut when_then = Vec::new();
+                while self.eat(&TokenKind::When) {
+                    let cond = self.parse_expr()?;
+                    self.expect(TokenKind::Then, "THEN")?;
+                    let then_val = self.parse_expr()?;
+                    when_then.push((cond, then_val));
+                }
+                let else_expr = if self.eat(&TokenKind::Else) {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                self.expect(TokenKind::End, "END")?;
+                Ok(Expr::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                })
+            }
+            TokenKind::Cast => {
+                self.advance();
+                self.expect(TokenKind::LParen, "'('")?;
+                let inner = self.parse_expr()?;
+                self.expect(TokenKind::As, "AS")?;
+                let dt = match self.peek() {
+                    TokenKind::Integer => { self.advance(); DataType::Integer }
+                    TokenKind::Real => { self.advance(); DataType::Real }
+                    TokenKind::Text => { self.advance(); DataType::Text }
+                    TokenKind::Blob => { self.advance(); DataType::Blob }
+                    _ => {
+                        return Err(ParseError::new(
+                            self.current_pos(),
+                            "expected type name in CAST".to_string(),
+                        ));
+                    }
+                };
+                self.expect(TokenKind::RParen, "')'")?;
+                Ok(Expr::Cast {
+                    expr: Box::new(inner),
+                    data_type: dt,
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
-                if self.eat(&TokenKind::Dot) {
+                if self.eat(&TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    if *self.peek() != TokenKind::RParen {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "')'")?;
+                    Ok(Expr::Function { name, args })
+                } else if self.eat(&TokenKind::Dot) {
                     let col = self.expect_ident()?;
                     Ok(Expr::QualifiedColumn {
                         table: name,

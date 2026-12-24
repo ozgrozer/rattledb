@@ -9,6 +9,7 @@ use crate::ast::{
 use crate::lexer::{Token, TokenKind, tokenize};
 
 pub struct Parser {
+    pub(crate) source: String,
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
     pub(crate) next_param: usize,
@@ -17,9 +18,27 @@ pub struct Parser {
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Parser {
         Parser {
+            source: String::new(),
             tokens,
             pos: 0,
             next_param: 0,
+        }
+    }
+
+    pub fn new_with_source(source: &str, tokens: Vec<Token>) -> Parser {
+        Parser {
+            source: source.to_string(),
+            tokens,
+            pos: 0,
+            next_param: 0,
+        }
+    }
+
+    pub(crate) fn slice_source(&self, start: usize, end: usize) -> String {
+        if start <= end && end <= self.source.len() {
+            self.source[start..end].trim().to_string()
+        } else {
+            String::new()
         }
     }
 
@@ -93,6 +112,13 @@ impl Parser {
             TokenKind::To => { self.advance(); Ok("to".to_string()) }
             TokenKind::Release => { self.advance(); Ok("release".to_string()) }
             TokenKind::Savepoint => { self.advance(); Ok("savepoint".to_string()) }
+            TokenKind::Outer => { self.advance(); Ok("outer".to_string()) }
+            TokenKind::Inner => { self.advance(); Ok("inner".to_string()) }
+            TokenKind::Left => { self.advance(); Ok("left".to_string()) }
+            TokenKind::Cross => { self.advance(); Ok("cross".to_string()) }
+            TokenKind::Total => { self.advance(); Ok("total".to_string()) }
+            TokenKind::Integer => { self.advance(); Ok("integer".to_string()) }
+            TokenKind::Blob => { self.advance(); Ok("blob".to_string()) }
             _ => Err(ParseError::new(p, "expected identifier".to_string())),
         }
     }
@@ -325,15 +351,16 @@ impl Parser {
             let table = self.expect_ident()?;
             self.expect(TokenKind::LParen, "'('")?;
             let column = self.expect_ident()?;
-            // Skip any extra columns in composite index declaration if present
+            let mut extra_columns = Vec::new();
             while self.eat(&TokenKind::Comma) {
-                let _ = self.expect_ident()?;
+                extra_columns.push(self.expect_ident()?);
             }
             self.expect(TokenKind::RParen, "')'")?;
             return Ok(Statement::CreateIndex(CreateIndexStmt {
                 name,
                 table,
                 column,
+                extra_columns,
                 unique,
                 if_not_exists,
             }));
@@ -355,8 +382,33 @@ impl Parser {
         self.expect(TokenKind::LParen, "'('")?;
 
         let mut columns = Vec::new();
+        let mut table_unique: Vec<Vec<String>> = Vec::new();
+        let mut composite_pk: Vec<String> = Vec::new();
         loop {
-            columns.push(self.parse_column_def()?);
+            if self.eat(&TokenKind::Unique) {
+                self.expect(TokenKind::LParen, "'('")?;
+                let mut ucols = Vec::new();
+                loop {
+                    ucols.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "')'")?;
+                table_unique.push(ucols);
+            } else if self.eat(&TokenKind::Primary) {
+                self.expect(TokenKind::Key, "KEY")?;
+                self.expect(TokenKind::LParen, "'('")?;
+                loop {
+                    composite_pk.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "')'")?;
+            } else {
+                columns.push(self.parse_column_def()?);
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -366,6 +418,8 @@ impl Parser {
             name,
             if_not_exists,
             columns,
+            table_unique,
+            composite_pk,
         }))
     }
 
@@ -408,35 +462,53 @@ impl Parser {
         Ok(Statement::AlterTable(AlterTableStmt { table, column }))
     }
 
+    fn parse_select_item(&mut self) -> Result<SelectItem, ParseError> {
+        if self.eat(&TokenKind::Star) {
+            return Ok(SelectItem::Wildcard);
+        }
+        if let TokenKind::Ident(tbl) = self.peek().clone() {
+            if *self.peek_next() == TokenKind::Dot
+                && self.pos + 2 < self.tokens.len()
+                && self.tokens[self.pos + 2].kind == TokenKind::Star
+            {
+                self.advance();
+                self.advance();
+                self.advance();
+                return Ok(SelectItem::TableWildcard(tbl));
+            }
+        }
+        let start_pos = self.current_pos();
+        let expr = self.parse_expr()?;
+        let end_pos = self.current_pos();
+        let raw = self.slice_source(start_pos, end_pos);
+        let alias = self.parse_optional_alias()?;
+        match expr {
+            Expr::Column(c) if alias.is_none() => Ok(SelectItem::Column(c)),
+            Expr::QualifiedColumn { table, column } if alias.is_none() => {
+                Ok(SelectItem::QualifiedColumn { table, column })
+            }
+            Expr::Aggregate { func, table, col } => Ok(SelectItem::Aggregate {
+                func,
+                table,
+                col,
+                alias,
+                raw,
+            }),
+            other => Ok(SelectItem::Expr {
+                expr: other,
+                alias,
+                raw,
+            }),
+        }
+    }
+
     fn parse_returning(&mut self) -> Result<Vec<SelectItem>, ParseError> {
         if !self.eat(&TokenKind::Returning) {
             return Ok(Vec::new());
         }
         let mut items = Vec::new();
         loop {
-            let item = match self.peek() {
-                TokenKind::Star => {
-                    self.advance();
-                    SelectItem::Wildcard
-                }
-                _ => {
-                    let first = self.expect_ident()?;
-                    if self.eat(&TokenKind::Dot) {
-                        if self.eat(&TokenKind::Star) {
-                            SelectItem::TableWildcard(first)
-                        } else {
-                            let col = self.expect_ident()?;
-                            SelectItem::QualifiedColumn {
-                                table: first,
-                                column: col,
-                            }
-                        }
-                    } else {
-                        SelectItem::Column(first)
-                    }
-                }
-            };
-            items.push(item);
+            items.push(self.parse_select_item()?);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -521,12 +593,18 @@ impl Parser {
         } else {
             None
         };
-        self.expect(TokenKind::Values, "VALUES")?;
-        let values = self.parse_value_tuple()?;
-        let mut extra_rows = Vec::new();
-        while self.eat(&TokenKind::Comma) {
-            extra_rows.push(self.parse_value_tuple()?);
-        }
+        let (values, extra_rows, default_values) = if self.eat(&TokenKind::Default) {
+            self.expect(TokenKind::Values, "VALUES")?;
+            (Vec::new(), Vec::new(), true)
+        } else {
+            self.expect(TokenKind::Values, "VALUES")?;
+            let values = self.parse_value_tuple()?;
+            let mut extra_rows = Vec::new();
+            while self.eat(&TokenKind::Comma) {
+                extra_rows.push(self.parse_value_tuple()?);
+            }
+            (values, extra_rows, false)
+        };
         let on_conflict = self.parse_on_conflict()?;
         let returning = self.parse_returning()?;
         Ok(Statement::Insert(InsertStmt {
@@ -534,6 +612,7 @@ impl Parser {
             columns,
             values,
             extra_rows,
+            default_values,
             on_conflict,
             returning,
         }))
@@ -544,85 +623,71 @@ impl Parser {
         let distinct = self.eat(&TokenKind::Distinct);
         let mut items = Vec::new();
         loop {
-            let item = match self.peek() {
-                TokenKind::Star => {
-                    self.advance();
-                    SelectItem::Wildcard
-                }
-                TokenKind::Count if *self.peek_next() == TokenKind::LParen => {
-                    self.parse_select_aggregate(AggFunc::CountAll, AggFunc::CountCol)?
-                }
-                TokenKind::Sum if *self.peek_next() == TokenKind::LParen => {
-                    self.parse_select_aggregate(AggFunc::Sum, AggFunc::Sum)?
-                }
-                TokenKind::Avg if *self.peek_next() == TokenKind::LParen => {
-                    self.parse_select_aggregate(AggFunc::Avg, AggFunc::Avg)?
-                }
-                TokenKind::Min if *self.peek_next() == TokenKind::LParen => {
-                    self.parse_select_aggregate(AggFunc::Min, AggFunc::Min)?
-                }
-                TokenKind::Max if *self.peek_next() == TokenKind::LParen => {
-                    self.parse_select_aggregate(AggFunc::Max, AggFunc::Max)?
-                }
-                _ => {
-                    let first = self.expect_ident()?;
-                    if self.eat(&TokenKind::Dot) {
-                        if self.eat(&TokenKind::Star) {
-                            SelectItem::TableWildcard(first)
-                        } else {
-                            let col = self.expect_ident()?;
-                            SelectItem::QualifiedColumn {
-                                table: first,
-                                column: col,
-                            }
-                        }
-                    } else {
-                        SelectItem::Column(first)
-                    }
-                }
-            };
-            // Skip optional AS alias on select item
-            if self.eat(&TokenKind::As) {
-                let _ = self.expect_ident()?;
-            }
-            items.push(item);
+            items.push(self.parse_select_item()?);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
-        self.expect(TokenKind::From, "FROM")?;
-        let table = self.expect_ident()?;
-        let table_alias = self.parse_optional_alias()?;
 
-        let mut joins = Vec::new();
-        loop {
-            let kind = if self.eat(&TokenKind::Inner) {
-                self.expect(TokenKind::Join, "JOIN")?;
-                Some(JoinKind::Inner)
-            } else if self.eat(&TokenKind::Left) {
-                let _ = self.eat(&TokenKind::Outer);
-                self.expect(TokenKind::Join, "JOIN")?;
-                Some(JoinKind::Left)
-            } else if self.eat(&TokenKind::Join) {
-                Some(JoinKind::Inner)
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                let jtable = self.expect_ident()?;
-                let jalias = self.parse_optional_alias()?;
-                self.expect(TokenKind::On, "ON")?;
-                let on = self.parse_expr()?;
-                joins.push(JoinClause {
-                    kind,
-                    table: jtable,
-                    alias: jalias,
-                    on,
-                });
-            } else {
-                break;
+        let (table, table_alias, joins) = if self.eat(&TokenKind::From) {
+            let table = self.expect_ident()?;
+            let table_alias = self.parse_optional_alias()?;
+
+            let mut joins = Vec::new();
+            loop {
+                if self.eat(&TokenKind::Comma) {
+                    let jtable = self.expect_ident()?;
+                    let jalias = self.parse_optional_alias()?;
+                    joins.push(JoinClause {
+                        kind: JoinKind::Cross,
+                        table: jtable,
+                        alias: jalias,
+                        on: Expr::Literal(crate::ast::Literal::Integer(1)),
+                    });
+                    continue;
+                }
+                let kind = if self.eat(&TokenKind::Cross) {
+                    self.expect(TokenKind::Join, "JOIN")?;
+                    Some(JoinKind::Cross)
+                } else if self.eat(&TokenKind::Inner) {
+                    self.expect(TokenKind::Join, "JOIN")?;
+                    Some(JoinKind::Inner)
+                } else if self.eat(&TokenKind::Left) {
+                    let _ = self.eat(&TokenKind::Outer);
+                    self.expect(TokenKind::Join, "JOIN")?;
+                    Some(JoinKind::Left)
+                } else if self.eat(&TokenKind::Join) {
+                    Some(JoinKind::Inner)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    let jtable = self.expect_ident()?;
+                    let jalias = self.parse_optional_alias()?;
+                    let on = if kind == JoinKind::Cross {
+                        if self.eat(&TokenKind::On) {
+                            self.parse_expr()?
+                        } else {
+                            Expr::Literal(crate::ast::Literal::Integer(1))
+                        }
+                    } else {
+                        self.expect(TokenKind::On, "ON")?;
+                        self.parse_expr()?
+                    };
+                    joins.push(JoinClause {
+                        kind,
+                        table: jtable,
+                        alias: jalias,
+                        on,
+                    });
+                } else {
+                    break;
+                }
             }
-        }
+            (table, table_alias, joins)
+        } else {
+            (String::new(), None, Vec::new())
+        };
 
         let selection = if self.eat(&TokenKind::Where) {
             Some(self.parse_expr()?)
@@ -647,29 +712,42 @@ impl Parser {
             None
         };
 
-        let order_by = if self.eat(&TokenKind::Order) {
+        let mut order_by = Vec::new();
+        if self.eat(&TokenKind::Order) {
             self.expect(TokenKind::By, "BY")?;
-            let first = self.expect_ident()?;
-            let (ob_table, column) = if self.eat(&TokenKind::Dot) {
-                let col = self.expect_ident()?;
-                (Some(first), col)
-            } else {
-                (None, first)
-            };
-            let desc = if self.eat(&TokenKind::Desc) {
-                true
-            } else {
-                let _ = self.eat(&TokenKind::Asc);
-                false
-            };
-            Some(OrderBy {
-                table: ob_table,
-                column,
-                desc,
-            })
-        } else {
-            None
-        };
+            loop {
+                let expr = self.parse_expr()?;
+                let desc = if self.eat(&TokenKind::Desc) {
+                    true
+                } else {
+                    let _ = self.eat(&TokenKind::Asc);
+                    false
+                };
+                match expr {
+                    Expr::Column(c) => order_by.push(OrderBy {
+                        table: None,
+                        column: c,
+                        expr: None,
+                        desc,
+                    }),
+                    Expr::QualifiedColumn { table: t, column: c } => order_by.push(OrderBy {
+                        table: Some(t),
+                        column: c,
+                        expr: None,
+                        desc,
+                    }),
+                    other => order_by.push(OrderBy {
+                        table: None,
+                        column: String::new(),
+                        expr: Some(other),
+                        desc,
+                    }),
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
 
         let mut limit = None;
         let mut limit_param = None;
@@ -711,6 +789,19 @@ impl Parser {
                 self.advance();
                 Ok((Some(n as usize), None))
             }
+            TokenKind::Minus if clause == "LIMIT" => {
+                self.advance();
+                match self.peek().clone() {
+                    TokenKind::IntLit(_) => {
+                        self.advance();
+                        Ok((None, None))
+                    }
+                    _ => Err(ParseError::new(
+                        p,
+                        format!("expected integer after - in {}", clause),
+                    )),
+                }
+            }
             TokenKind::Question => {
                 self.advance();
                 let idx = self.next_param;
@@ -751,14 +842,7 @@ impl Parser {
         }
     }
 
-    fn parse_select_aggregate(
-        &mut self,
-        star_func: AggFunc,
-        col_func: AggFunc,
-    ) -> Result<SelectItem, ParseError> {
-        let (func, table, col) = self.parse_agg_args(star_func, col_func)?;
-        Ok(SelectItem::Aggregate { func, table, col })
-    }
+
 
     fn parse_update(&mut self) -> Result<Statement, ParseError> {
         self.advance(); // UPDATE
@@ -808,7 +892,7 @@ impl Parser {
 
 pub fn parse_sql(input: &str) -> Result<Statement, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new_with_source(input, tokens);
     let stmt = parser.parse_statement()?;
     if *parser.peek() != TokenKind::Eof {
         return Err(ParseError::new(
@@ -821,7 +905,7 @@ pub fn parse_sql(input: &str) -> Result<Statement, ParseError> {
 
 pub fn parse_script(input: &str) -> Result<Vec<Statement>, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new_with_source(input, tokens);
     let mut stmts = Vec::new();
     while *parser.peek() != TokenKind::Eof {
         if parser.eat(&TokenKind::Semicolon) {

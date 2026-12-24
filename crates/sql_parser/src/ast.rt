@@ -34,6 +34,7 @@ pub enum Literal {
     Integer(i64),
     Real(f64),
     Text(String),
+    Blob(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Concat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,7 @@ pub enum AggFunc {
     Avg,
     Min,
     Max,
+    Total,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +108,19 @@ pub enum Expr {
         table: Option<String>,
         col: Option<String>,
     },
+    Function {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        when_then: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        data_type: DataType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +136,13 @@ pub enum SelectItem {
         func: AggFunc,
         table: Option<String>,
         col: Option<String>,
+        alias: Option<String>,
+        raw: String,
+    },
+    Expr {
+        expr: Expr,
+        alias: Option<String>,
+        raw: String,
     },
 }
 
@@ -126,6 +150,7 @@ pub enum SelectItem {
 pub enum JoinKind {
     Inner,
     Left,
+    Cross,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +165,7 @@ pub struct JoinClause {
 pub struct OrderBy {
     pub table: Option<String>,
     pub column: String,
+    pub expr: Option<Expr>,
     pub desc: bool,
 }
 
@@ -154,6 +180,8 @@ pub struct CreateTableStmt {
     pub name: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
+    pub table_unique: Vec<Vec<String>>,
+    pub composite_pk: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +201,7 @@ pub struct CreateIndexStmt {
     pub name: String,
     pub table: String,
     pub column: String,
+    pub extra_columns: Vec<String>,
     pub unique: bool,
     pub if_not_exists: bool,
 }
@@ -204,6 +233,7 @@ pub struct InsertStmt {
     pub columns: Option<Vec<String>>,
     pub values: Vec<Expr>,
     pub extra_rows: Vec<Vec<Expr>>,
+    pub default_values: bool,
     pub on_conflict: Option<OnConflictClause>,
     pub returning: Vec<SelectItem>,
 }
@@ -218,7 +248,7 @@ pub struct SelectStmt {
     pub selection: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
-    pub order_by: Option<OrderBy>,
+    pub order_by: Vec<OrderBy>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub limit_param: Option<usize>,

@@ -83,6 +83,13 @@ pub enum TokenKind {
     Avg,
     Min,
     Max,
+    Total,
+    Cross,
+    Case,
+    When,
+    Then,
+    Else,
+    Cast,
 
     // Identifiers and literals
     Ident(String),
@@ -108,6 +115,9 @@ pub enum TokenKind {
     Plus,
     Minus,
     Slash,
+    Percent,
+    Concat,
+    BlobLit(Vec<u8>),
 
     Eof,
 }
@@ -190,7 +200,35 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             b'+' => { tokens.push(Token { kind: TokenKind::Plus, pos: start }); i += 1; }
             b'-' => { tokens.push(Token { kind: TokenKind::Minus, pos: start }); i += 1; }
             b'/' => { tokens.push(Token { kind: TokenKind::Slash, pos: start }); i += 1; }
-            b'=' => { tokens.push(Token { kind: TokenKind::Eq, pos: start }); i += 1; }
+            b'%' => { tokens.push(Token { kind: TokenKind::Percent, pos: start }); i += 1; }
+            b'|' => {
+                if i + 1 < len && bytes[i + 1] == b'|' {
+                    tokens.push(Token { kind: TokenKind::Concat, pos: start });
+                    i += 2;
+                } else {
+                    return Err(ParseError::new(start, "unexpected character '|'".to_string()));
+                }
+            }
+            b'[' => {
+                i += 1;
+                let name_start = i;
+                while i < len && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i >= len {
+                    return Err(ParseError::new(start, "unterminated bracket identifier".to_string()));
+                }
+                let name = input[name_start..i].to_string();
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Ident(name), pos: start });
+            }
+            b'=' => {
+                tokens.push(Token { kind: TokenKind::Eq, pos: start });
+                i += 1;
+                if i < len && bytes[i] == b'=' {
+                    i += 1;
+                }
+            }
             b'?' => {
                 i += 1;
                 if i < len && bytes[i].is_ascii_digit() {
@@ -295,6 +333,33 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     tokens.push(Token { kind: TokenKind::IntLit(v), pos: start });
                 }
             }
+            b'x' | b'X' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                i += 2;
+                let hex_start = i;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= len {
+                    return Err(ParseError::new(start, "unterminated blob literal".to_string()));
+                }
+                let hex = &bytes[hex_start..i];
+                i += 1;
+                if hex.len() % 2 != 0 {
+                    return Err(ParseError::new(start, "blob literal must have an even number of hex digits".to_string()));
+                }
+                let mut out = Vec::with_capacity(hex.len() / 2);
+                let mut h = 0;
+                while h < hex.len() {
+                    let hi = hex_val(hex[h]);
+                    let lo = hex_val(hex[h + 1]);
+                    match (hi, lo) {
+                        (Some(a), Some(b)) => out.push((a << 4) | b),
+                        _ => return Err(ParseError::new(start, "invalid hex digit in blob literal".to_string())),
+                    }
+                    h += 2;
+                }
+                tokens.push(Token { kind: TokenKind::BlobLit(out), pos: start });
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -342,7 +407,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "NULL" => TokenKind::Null,
         "TRUE" => TokenKind::True,
         "FALSE" => TokenKind::False,
-        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" => TokenKind::Integer,
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" | "SERIAL" => TokenKind::Integer,
         "REAL" | "FLOAT" | "DOUBLE" | "NUMERIC" => TokenKind::Real,
         "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "CLOB" => TokenKind::Text,
         "BLOB" => TokenKind::Blob,
@@ -396,6 +461,22 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "AVG" => TokenKind::Avg,
         "MIN" => TokenKind::Min,
         "MAX" => TokenKind::Max,
+        "TOTAL" => TokenKind::Total,
+        "CROSS" => TokenKind::Cross,
+        "CASE" => TokenKind::Case,
+        "WHEN" => TokenKind::When,
+        "THEN" => TokenKind::Then,
+        "ELSE" => TokenKind::Else,
+        "CAST" => TokenKind::Cast,
         _ => TokenKind::Ident(word.to_string()),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
