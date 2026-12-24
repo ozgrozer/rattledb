@@ -625,6 +625,10 @@ fn run_mode(mode: DurabilityMode) -> Result<String, String> {
         });
     }
 
+    if mode != DurabilityMode::Memory {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    }
+
     // Print table and build JSON matching sqlite_bench.c
     println!("
 == {} ({}) [sink={}]", mode_name(mode), mode_desc(mode), sink);

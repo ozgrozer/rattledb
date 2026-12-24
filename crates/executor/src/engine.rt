@@ -15,7 +15,10 @@ use crate::wal_codec;
 
 use btree::ColumnStore;
 
+const WAL_AUTO_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
 pub struct Database {
+    pub db_path: Option<String>,
     pub tables: Vec<Option<Table>>,
     pub table_names: HashMap<String, usize>,
     pub index_names: HashMap<String, (usize, String)>,
@@ -28,11 +31,13 @@ pub struct Database {
     pub last_changes: usize,
     pub last_insert_rowid: i64,
     pub(crate) replaying: bool,
+    pub(crate) wal_scratch: Vec<u8>,
 }
 
 impl Database {
     pub fn open_memory() -> Database {
         Database {
+            db_path: None,
             tables: Vec::new(),
             table_names: HashMap::new(),
             index_names: HashMap::new(),
@@ -45,18 +50,21 @@ impl Database {
             last_changes: 0,
             last_insert_rowid: 0,
             replaying: false,
+            wal_scratch: Vec::with_capacity(256),
         }
     }
 
     pub fn open_file(path: &str, mode: DurabilityMode) -> Result<Database, String> {
-        let pager = Pager::open_file(path, mode, 4096)
-            .map_err(|e| format!("failed to open db file {}: {:?}", path, e))?;
+        let snap_records = Wal::read_records_from_path(path)
+            .map_err(|e| format!("failed to read db snapshot {}: {:?}", path, e))?;
+        let pager = Pager::open_memory(4096);
         let mut wal = Wal::open_file(path, mode)
             .map_err(|e| format!("failed to open wal file {}: {:?}", path, e))?;
         let records = wal
             .read_all_records()
             .map_err(|e| format!("failed to read wal records: {:?}", e))?;
         let mut db = Database {
+            db_path: Some(path.to_string()),
             tables: Vec::new(),
             table_names: HashMap::new(),
             index_names: HashMap::new(),
@@ -69,7 +77,14 @@ impl Database {
             last_changes: 0,
             last_insert_rowid: 0,
             replaying: false,
+            wal_scratch: Vec::with_capacity(256),
         };
+        if !snap_records.is_empty() {
+            db.replaying = true;
+            let res = wal_codec::replay_wal_records(&mut db, &snap_records);
+            db.replaying = false;
+            res?;
+        }
         if !records.is_empty() {
             db.replaying = true;
             let res = wal_codec::replay_wal_records(&mut db, &records);
@@ -77,6 +92,16 @@ impl Database {
             res?;
         }
         Ok(db)
+    }
+
+    pub(crate) fn commit_wal_and_maybe_checkpoint(&mut self) -> Result<(), String> {
+        self.wal
+            .commit()
+            .map_err(|e| format!("wal commit error: {:?}", e))?;
+        if !self.in_txn && !self.replaying && self.wal.write_offset() >= WAL_AUTO_CHECKPOINT_BYTES {
+            wal_codec::checkpoint_database(self)?;
+        }
+        Ok(())
     }
 
     pub fn checkpoint(&mut self) -> Result<(), String> {
@@ -184,9 +209,7 @@ impl Database {
                 self.implicit_txn = false;
                 self.undo_log.clear();
                 self.savepoints.clear();
-                self.wal
-                    .commit()
-                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+                self.commit_wal_and_maybe_checkpoint()?;
                 Ok(QueryResult::Ok)
             }
             Plan::Rollback => self.exec_rollback(),
@@ -274,19 +297,12 @@ impl Database {
                     });
                 }
                 if changed > 0 && !self.replaying && self.wal.mode != DurabilityMode::Memory {
-                    let row = {
-                        let table = self.table_ref(*table_idx)?;
-                        let s = table.store.pk_index.get(pk).unwrap() as usize;
-                        table.read_full_row(s)
-                    };
-                    let payload = wal_codec::encode_update(table_name, pk, &row);
+                    let payload = wal_codec::encode_update_int_col(table_name, pk, *target_col, new_val);
                     self.wal
-                        .append(WalRecordKind::Update, &payload)
+                        .append(WalRecordKind::UpdateIntCol, &payload)
                         .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
-                        self.wal
-                            .commit()
-                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                        self.commit_wal_and_maybe_checkpoint()?;
                     }
                 }
                 self.last_changes = changed;
@@ -389,23 +405,24 @@ impl Database {
                     }
                 }
                 if changed > 0 && log_wal {
-                    let mut u = 0;
-                    while u < wal_updated_slots.len() {
-                        let s = wal_updated_slots[u];
-                        let (pk, row) = {
-                            let table = self.table_ref(*table_idx)?;
-                            (table.store.slot_pk[s], table.read_full_row(s))
-                        };
-                        let payload = wal_codec::encode_update(table_name, pk, &row);
-                        self.wal
-                            .append(WalRecordKind::Update, &payload)
-                            .map_err(|e| format!("wal append error: {:?}", e))?;
-                        u += 1;
-                    }
+                    let pairs: Vec<(i64, i64)> = {
+                        let table = self.table_ref(*table_idx)?;
+                        let islice = table.store.int_slice(*target_col).unwrap();
+                        let mut p = Vec::with_capacity(wal_updated_slots.len());
+                        let mut u = 0;
+                        while u < wal_updated_slots.len() {
+                            let s = wal_updated_slots[u];
+                            p.push((table.store.slot_pk[s], islice[s]));
+                            u += 1;
+                        }
+                        p
+                    };
+                    let payload = wal_codec::encode_update_int_batch(table_name, *target_col, &pairs);
+                    self.wal
+                        .append(WalRecordKind::UpdateIntBatch, &payload)
+                        .map_err(|e| format!("wal append error: {:?}", e))?;
                     if !self.in_txn {
-                        self.wal
-                            .commit()
-                            .map_err(|e| format!("wal commit error: {:?}", e))?;
+                        self.commit_wal_and_maybe_checkpoint()?;
                     }
                 }
                 self.last_changes = changed;
@@ -746,7 +763,7 @@ impl Database {
     fn exec_create_table(&mut self, c: &CreateTableStmt) -> Result<QueryResult, String> {
         let key = c.name.to_ascii_lowercase();
         if self.table_names.contains_key(&key) {
-            if c.if_not_exists {
+            if c.if_not_exists || self.replaying {
                 return Ok(QueryResult::Ok);
             }
             return Err(format!("table {} already exists", c.name));
@@ -873,7 +890,7 @@ impl Database {
     fn exec_create_index(&mut self, ci: &CreateIndexStmt) -> Result<QueryResult, String> {
         let key = ci.name.to_ascii_lowercase();
         if self.index_names.contains_key(&key) {
-            if ci.if_not_exists {
+            if ci.if_not_exists || self.replaying {
                 return Ok(QueryResult::Ok);
             }
             return Err(format!("index {} already exists", ci.name));
@@ -988,17 +1005,19 @@ impl Database {
         };
 
         let write_wal = !self.replaying && self.wal.mode != DurabilityMode::Memory;
-        let wal_row: Option<Row>;
+        let inserted_slot: usize;
         {
             let table = self.table_mut(table_idx)?;
             let slot = table.store.alloc_slot(pk)? as usize;
             let ncols = table.schema.columns.len();
-            let mut provided = vec![false; ncols];
+            let mut provided_mask: u64 = 0;
 
             let mut i = 0;
             while i < col_map.len() {
                 let ci = col_map[i];
-                provided[ci] = true;
+                if ci < 64 {
+                    provided_mask |= 1u64 << ci;
+                }
                 match &values[i] {
                     Expr::Param(pidx) => {
                         if *pidx >= params.len() {
@@ -1027,12 +1046,15 @@ impl Database {
                 }
                 i += 1;
             }
-            let mut c = 0;
-            while c < ncols {
-                if !provided[c] && pk_col != Some(c) {
-                    table.store.set_null(c, slot, true);
+            if col_map.len() < ncols {
+                let mut c = 0;
+                while c < ncols {
+                    let is_prov = c < 64 && ((provided_mask & (1u64 << c)) != 0);
+                    if !is_prov && pk_col != Some(c) {
+                        table.store.set_null(c, slot, true);
+                    }
+                    c += 1;
                 }
-                c += 1;
             }
             if let Some(pkc) = pk_col {
                 table.store.set_null(pkc, slot, false);
@@ -1042,11 +1064,7 @@ impl Database {
                 table.store.delete_by_pk(pk);
                 return Err(e);
             }
-            wal_row = if write_wal {
-                Some(table.read_full_row(slot))
-            } else {
-                None
-            };
+            inserted_slot = slot;
         }
 
         if self.in_txn {
@@ -1056,15 +1074,15 @@ impl Database {
             });
         }
 
-        if let Some(ref row) = wal_row {
-            let payload = wal_codec::encode_insert(table_name, pk, row);
+        if write_wal {
+            if let Some(Some(ref table)) = self.tables.get(table_idx) {
+                wal_codec::encode_insert_from_table_into(table, inserted_slot, pk, &mut self.wal_scratch);
+            }
             self.wal
-                .append(WalRecordKind::Insert, &payload)
+                .append(WalRecordKind::Insert, &self.wal_scratch)
                 .map_err(|e| format!("wal append error: {:?}", e))?;
             if !self.in_txn {
-                self.wal
-                    .commit()
-                    .map_err(|e| format!("wal commit error: {:?}", e))?;
+                self.commit_wal_and_maybe_checkpoint()?;
             }
         }
 
@@ -1145,6 +1163,48 @@ impl Database {
 
     pub(crate) fn apply_wal_update(&mut self, table_name: &str, pk: i64, row: &[Value]) -> Result<(), String> {
         self.wal_write_row(table_name, pk, row)
+    }
+
+    pub(crate) fn apply_wal_update_int_col(
+        &mut self,
+        table_name: &str,
+        pk: i64,
+        col_idx: usize,
+        val: i64,
+    ) -> Result<(), String> {
+        let tidx = self.find_table_idx(table_name)?;
+        let table = self.table_mut(tidx)?;
+        if let Some(slot) = table.store.pk_index.get(pk) {
+            let s = slot as usize;
+            if table.store.alive[s] != 0 {
+                table.store.set_null(col_idx, s, false);
+                table.store.columns[col_idx].set_int(s, val);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_wal_update_int_batch(
+        &mut self,
+        table_name: &str,
+        col_idx: usize,
+        pairs: &[(i64, i64)],
+    ) -> Result<(), String> {
+        let tidx = self.find_table_idx(table_name)?;
+        let table = self.table_mut(tidx)?;
+        let mut i = 0;
+        while i < pairs.len() {
+            let (pk, val) = pairs[i];
+            if let Some(slot) = table.store.pk_index.get(pk) {
+                let s = slot as usize;
+                if table.store.alive[s] != 0 {
+                    table.store.set_null(col_idx, s, false);
+                    table.store.columns[col_idx].set_int(s, val);
+                }
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_wal_delete(&mut self, table_name: &str, pk: i64) -> Result<(), String> {

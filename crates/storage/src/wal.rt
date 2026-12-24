@@ -17,7 +17,32 @@ use crate::pager::DurabilityMode;
 
 pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
 pub const WAL_HEADER_SIZE: usize = 24;
-const WAL_BUFFER_FLUSH_THRESHOLD: usize = 65536;
+const WAL_BUFFER_FLUSH_THRESHOLD: usize = 262144;
+const WAL_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
+
+#[inline]
+fn wal_checksum32(hdr20: &[u8], payload: &[u8]) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= read_u64_le(hdr20, 0);
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= read_u64_le(hdr20, 8);
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= read_u32_le(hdr20, 16) as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    let len = payload.len();
+    let mut i = 0;
+    while i + 8 <= len {
+        h ^= read_u64_le(payload, i);
+        h = h.wrapping_mul(0x100000001b3);
+        i += 8;
+    }
+    while i < len {
+        h ^= payload[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    ((h ^ (h >> 32)) & 0xffff_ffff) as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalRecordKind {
@@ -31,6 +56,8 @@ pub enum WalRecordKind {
     CreateIndex = 8,
     DropIndex = 9,
     AlterTable = 10,
+    UpdateIntCol = 11,
+    UpdateIntBatch = 12,
 }
 
 impl WalRecordKind {
@@ -46,6 +73,8 @@ impl WalRecordKind {
             8 => Some(WalRecordKind::CreateIndex),
             9 => Some(WalRecordKind::DropIndex),
             10 => Some(WalRecordKind::AlterTable),
+            11 => Some(WalRecordKind::UpdateIntCol),
+            12 => Some(WalRecordKind::UpdateIntBatch),
             _ => None,
         }
     }
@@ -62,6 +91,8 @@ pub struct Wal {
     pub mode: DurabilityMode,
     file: Option<File>,
     write_offset: u64,
+    allocated_len: u64,
+    txn_bytes: u64,
     next_lsn: u64,
     buf: Vec<u8>,
 }
@@ -72,6 +103,8 @@ impl Wal {
             mode: DurabilityMode::Memory,
             file: None,
             write_offset: 0,
+            allocated_len: 0,
+            txn_bytes: 0,
             next_lsn: 1,
             buf: Vec::new(),
         }
@@ -88,10 +121,13 @@ impl Wal {
             .create(true)
             .open(&wal_path)?;
 
+        let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Wal {
             mode,
             file: Some(file),
             write_offset: 0,
+            allocated_len: cur_len,
+            txn_bytes: 0,
             next_lsn: 1,
             buf: Vec::with_capacity(WAL_BUFFER_FLUSH_THRESHOLD + 4096),
         })
@@ -104,24 +140,19 @@ impl Wal {
         let lsn = self.next_lsn;
         self.next_lsn += 1;
 
-        let start = self.buf.len();
         let total = WAL_HEADER_SIZE + payload.len();
-        self.buf.resize(start + total, 0);
-
-        write_u32_le(&mut self.buf, start, WAL_MAGIC);
-        write_u64_le(&mut self.buf, start + 4, lsn);
-        self.buf[start + 12] = kind as u8;
-        write_u32_le(&mut self.buf, start + 16, payload.len() as u32);
+        self.txn_bytes += total as u64;
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        write_u32_le(&mut hdr, 0, WAL_MAGIC);
+        write_u64_le(&mut hdr, 4, lsn);
+        hdr[12] = kind as u8;
+        write_u32_le(&mut hdr, 16, payload.len() as u32);
+        let csum = wal_checksum32(&hdr[0..20], payload);
+        write_u32_le(&mut hdr, 20, csum);
+        self.buf.extend_from_slice(&hdr);
         if !payload.is_empty() {
-            self.buf[start + WAL_HEADER_SIZE..start + total].copy_from_slice(payload);
+            self.buf.extend_from_slice(payload);
         }
-
-        let mut h = fnv1a_64(&self.buf[start..start + 20]);
-        if !payload.is_empty() {
-            h ^= fnv1a_64(payload);
-        }
-        let csum = ((h ^ (h >> 32)) & 0xffff_ffff) as u32;
-        write_u32_le(&mut self.buf, start + 20, csum);
 
         if self.buf.len() >= WAL_BUFFER_FLUSH_THRESHOLD {
             self.flush_buffer(false)?;
@@ -134,22 +165,61 @@ impl Wal {
             return Ok(());
         }
         self.append(WalRecordKind::Commit, &[])?;
-        match self.mode {
+        let res = match self.mode {
             DurabilityMode::Memory => Ok(()),
             DurabilityMode::WalNormal => self.flush_buffer(false),
             DurabilityMode::WalFull => self.flush_buffer(true),
-        }
+        };
+        self.txn_bytes = 0;
+        res
     }
 
     pub fn discard_unflushed(&mut self) {
         self.buf.clear();
     }
 
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
+    }
+
+    fn ensure_preallocated(&mut self, needed_end: u64) -> io::Result<()> {
+        if self.mode != DurabilityMode::WalFull || needed_end <= self.allocated_len {
+            return Ok(());
+        }
+        if let Some(ref file) = self.file {
+            let mut target = ((needed_end + WAL_PREALLOC_CHUNK - 1) / WAL_PREALLOC_CHUNK) * WAL_PREALLOC_CHUNK;
+            if target < WAL_PREALLOC_CHUNK {
+                target = WAL_PREALLOC_CHUNK;
+            }
+            let zeros = vec![0u8; 65536];
+            let mut pos = self.allocated_len;
+            while pos < target {
+                let step = if target - pos < zeros.len() as u64 {
+                    (target - pos) as usize
+                } else {
+                    zeros.len()
+                };
+                file.write_all_at(&zeros[..step], pos)?;
+                pos += step as u64;
+            }
+            file.sync_all()?;
+            self.allocated_len = target;
+        }
+        Ok(())
+    }
+
     pub fn flush_buffer(&mut self, sync: bool) -> io::Result<()> {
+        if sync && !self.buf.is_empty() && self.txn_bytes <= 4096 {
+            let needed_end = self.write_offset + self.buf.len() as u64;
+            self.ensure_preallocated(needed_end)?;
+        }
         if let Some(ref file) = self.file {
             if !self.buf.is_empty() {
                 file.write_all_at(&self.buf, self.write_offset)?;
                 self.write_offset += self.buf.len() as u64;
+                if self.write_offset > self.allocated_len {
+                    self.allocated_len = self.write_offset;
+                }
                 self.buf.clear();
             }
             if sync {
@@ -163,13 +233,68 @@ impl Wal {
         if self.mode == DurabilityMode::Memory {
             return Ok(());
         }
-        self.flush_buffer(true)?;
+        self.buf.clear();
         if let Some(ref file) = self.file {
             file.set_len(0)?;
             file.sync_data()?;
         }
         self.write_offset = 0;
+        self.allocated_len = 0;
+        self.txn_bytes = 0;
         Ok(())
+    }
+
+    pub fn encode_frame(buf: &mut Vec<u8>, lsn: u64, kind: WalRecordKind, payload: &[u8]) {
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        write_u32_le(&mut hdr, 0, WAL_MAGIC);
+        write_u64_le(&mut hdr, 4, lsn);
+        hdr[12] = kind as u8;
+        write_u32_le(&mut hdr, 16, payload.len() as u32);
+        let csum = wal_checksum32(&hdr[0..20], payload);
+        write_u32_le(&mut hdr, 20, csum);
+        buf.extend_from_slice(&hdr);
+        if !payload.is_empty() {
+            buf.extend_from_slice(payload);
+        }
+    }
+
+    pub fn read_records_from_path(path: &str) -> io::Result<Vec<WalRecord>> {
+        let file = match OpenOptions::new().read(true).open(path) {
+            Ok(f) => f,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut records = Vec::new();
+        let mut offset: u64 = 0;
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        loop {
+            match file.read_exact_at(&mut hdr, offset) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            let magic = read_u32_le(&hdr, 0);
+            if magic != WAL_MAGIC {
+                break;
+            }
+            let lsn = read_u64_le(&hdr, 4);
+            let Some(kind) = WalRecordKind::from_u8(hdr[12]) else {
+                break;
+            };
+            let payload_len = read_u32_le(&hdr, 16) as usize;
+            let expected_csum = read_u32_le(&hdr, 20);
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                if file.read_exact_at(&mut payload, offset + WAL_HEADER_SIZE as u64).is_err() {
+                    break;
+                }
+            }
+            let actual_csum = wal_checksum32(&hdr[0..20], &payload);
+            if actual_csum != expected_csum {
+                break;
+            }
+            records.push(WalRecord { lsn, kind, payload });
+            offset += (WAL_HEADER_SIZE + payload_len) as u64;
+        }
+        Ok(records)
     }
 
     pub fn read_all_records(&mut self) -> io::Result<Vec<WalRecord>> {
@@ -203,11 +328,7 @@ impl Wal {
                 }
             }
 
-            let mut h = fnv1a_64(&hdr[0..20]);
-            if payload_len > 0 {
-                h ^= fnv1a_64(&payload);
-            }
-            let actual_csum = ((h ^ (h >> 32)) & 0xffff_ffff) as u32;
+            let actual_csum = wal_checksum32(&hdr[0..20], &payload);
             if actual_csum != expected_csum {
                 break;
             }
