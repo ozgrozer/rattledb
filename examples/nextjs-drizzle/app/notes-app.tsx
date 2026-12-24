@@ -243,9 +243,9 @@ export default function NotesApp() {
   return (
     <div className="app">
       <aside className="sidebar">
-        <header className="sidebar-header">
+        <header className="col-header sidebar-header">
           <div className="brand">
-            <h1>Notes</h1>
+            <h1 className="col-title">Notes</h1>
             <span className="badge">RattleDB</span>
           </div>
           <button className="btn btn-primary" onClick={() => void createNote()} title="New note">
@@ -278,21 +278,14 @@ export default function NotesApp() {
       </aside>
 
       <main className="editor">
-        {loadError ? (
-          <div className="empty-state">
-            <h2>Could not load notes</h2>
-            <p>{loadError}</p>
-            <p className="hint">
-              Is RattleDB running? Start it with <code>rattledb --serve --port 5439</code>.
-            </p>
-          </div>
-        ) : selected ? (
-          <>
-            <div className="editor-bar">
-              <span className="editor-date">{formatFullDate(selected.updatedAt)}</span>
+        <header className="col-header editor-header">
+          <h2 className="col-title">Editor</h2>
+          {selected && !loadError && (
+            <div className="editor-actions">
               <span className={`save-status${status === "error" ? " error" : ""}`} aria-live="polite">
                 {statusLabel}
               </span>
+              <span className="editor-date">{formatFullDate(selected.updatedAt)}</span>
               <button className="btn btn-delete" onClick={() => void deleteSelected()} title="Delete note">
                 <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
                   <path
@@ -307,24 +300,30 @@ export default function NotesApp() {
                 Delete
               </button>
             </div>
-            <textarea
-              ref={textareaRef}
-              className="editor-text"
-              value={draft}
-              onChange={(e) => onChange(e.target.value)}
-              onBlur={flushAll}
-              placeholder="Start writing..."
-              spellCheck
-              aria-label="Note content"
-            />
-          </>
+          )}
+        </header>
+        {loadError ? (
+          <div className="empty-state">
+            <h2>Could not load notes</h2>
+            <p>{loadError}</p>
+            <p className="hint">
+              Is RattleDB running? Start it with <code>rattledb --serve --port 5439</code>.
+            </p>
+          </div>
+        ) : selected ? (
+          <textarea
+            ref={textareaRef}
+            className="editor-text"
+            value={draft}
+            onChange={(e) => onChange(e.target.value)}
+            onBlur={flushAll}
+            placeholder="Start writing..."
+            spellCheck
+            aria-label="Note content"
+          />
         ) : loaded ? (
           <div className="empty-state">
-            <h2>No note selected</h2>
-            <p>Create a note to start writing.</p>
-            <button className="btn btn-primary" onClick={() => void createNote()}>
-              <span aria-hidden="true">+</span> Create a note
-            </button>
+            <p>Select a note or click New Note to get started.</p>
           </div>
         ) : null}
       </main>
