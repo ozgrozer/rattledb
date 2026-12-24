@@ -1,0 +1,5 @@
+# Keep the build context small; only the rattledb binary is copied into the image.
+*
+!rattledb
+!bazel-bin/rattledb
+!bazel-bin/rattledb_fast
