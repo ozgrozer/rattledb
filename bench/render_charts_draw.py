@@ -33,9 +33,11 @@ C = {
     "bg": "#F8F7F4",
     "ink": "#0F172A", "slate": "#475569", "muted": "#64748B", "faint": "#94A3B8",
     "border": "#E5E7EB", "line": "#EEF0F3",
-    "rt_a": "#4F46E5", "rt_b": "#7C3AED", "rt_val": "#3730A3",
-    "sq_a": "#CBD5E1", "sq_b": "#94A3B8", "sq_val": "#475569",
-    "track": "#F1F3F6",
+    # RattleDB: warm amber / gold.  SQLite: clean neutral zinc gray.
+    "rt_a": "#FBB024", "rt_b": "#E07C05", "rt_val": "#B45309",
+    "rt_deep": "#D97706", "rt_text": "#92400E", "rt_tint": "#FEF3C7", "rt_edge": "#FDE68A",
+    "sq_a": "#D4D4D8", "sq_b": "#A1A1AA", "sq_val": "#6B7280",
+    "track": "#F3F3F1",
 }
 
 class Canvas:
@@ -50,10 +52,10 @@ class Canvas:
             d = np.sqrt(((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2)
             m = np.clip(1 - d, 0, 1) ** 1.8 * strength
             return m[..., None] * (np.array(hexrgb(color), np.float32) - base)
-        base = base + wash(-60, -80, 900, 560, "#C7D2FE", 0.55)     # soft indigo, top-left
-        base = base + wash(1660, -60, 860, 540, "#FDE68A", 0.42)    # soft amber, top-right
-        base = base + wash(1500, 980, 820, 480, "#A7F3D0", 0.40)    # soft mint, bottom-right
-        base = base + wash(80, 960, 760, 440, "#BAE6FD", 0.35)      # soft sky, bottom-left
+        base = base + wash(-60, -80, 900, 560, "#FDE68A", 0.50)     # soft amber, top-left
+        base = base + wash(1660, -60, 860, 540, "#FED7AA", 0.40)    # soft peach, top-right
+        base = base + wash(1500, 980, 820, 480, "#FDE9B8", 0.40)    # soft warm cream, bottom-right
+        base = base + wash(80, 960, 760, 440, "#E7E5E4", 0.55)      # soft warm stone, bottom-left
         return Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
 
     # ---- primitives (coordinates in 1600x900 space)
@@ -153,7 +155,7 @@ def pill_style(ratio):
     if ratio is None or 0.995 < ratio < 1.005:
         return ("#F1F5F9", "#475569", "#E2E8F0")
     if ratio >= 1.005:
-        return ("#ECFDF5", "#047857", "#A7F3D0")
+        return (C["rt_tint"], C["rt_text"], C["rt_edge"])
     return ("#FFF1F2", "#BE123C", "#FECDD3")
 
 def pill_width(cv, ratio, size):
@@ -197,18 +199,18 @@ def badge(cv, right, top):
     return w
 
 def kicker(cv, x, y):
-    cv.gradient_rrect([x, y, x + 32, y + 32], 10, C["rt_a"], C["rt_b"], diagonal=True)
+    cv.gradient_rrect([x, y, x + 32, y + 32], 10, C["rt_deep"], C["rt_text"], diagonal=True)
     cv.text((x + 16, y + 17), "R", 18, 800, "#FFFFFF", anchor="mm")
     cv.text((x + 44, y + 17), "RATTLEDB", 18, 800, C["ink"], anchor="lm", spacing=18 * 0.14)
     wx = x + 44 + cv.width("RATTLEDB", 18, 800, spacing=18 * 0.14)
     cv.text((wx + 10, y + 17), "BENCHMARKS", 18, 600, C["muted"], anchor="lm", spacing=18 * 0.14)
 
 def legend(cv, right, cy):
-    items = [("SQLite " + SQV, C["sq_a"], C["sq_b"]), ("RattleDB" + (" (example)" if PH else ""), C["rt_a"], C["rt_b"])]
+    items = [("SQLite " + SQV, C["sq_a"], C["sq_b"], False), ("RattleDB" + (" (example)" if PH else ""), C["rt_a"], C["rt_b"], True)]
     x = right
-    for label, a, b in items:
-        tw = cv.width(label, 20, 600)
-        cv.text((x, cy), label, 20, 600, C["slate"], anchor="rm")
+    for label, a, b, is_rt in items:
+        tw = cv.width(label, 20, 700 if is_rt else 600)
+        cv.text((x, cy), label, 20, 700 if is_rt else 600, C["ink"] if is_rt else C["sq_val"], anchor="rm")
         x -= tw + 10
         cv.gradient_rrect([x - 28, cy - 7, x, cy + 7], 7, a, b)
         x -= 28 + 28
@@ -295,7 +297,7 @@ def card2(spec):
     gap = 24
     cw = (W - 2 * M - gap * 2) / 3
     ps = 16.5
-    accents = [("#0EA5E9", "#38BDF8"), (C["rt_a"], C["rt_b"]), ("#D97706", "#F59E0B")]
+    accents = [(C["rt_a"], C["rt_deep"])] * 3
     for ci, col in enumerate(cols):
         x0 = M + ci * (cw + gap)
         x1 = x0 + cw
@@ -333,7 +335,7 @@ def card2(spec):
         cv.rrect([x0 + 1, gy, x1 - 1, bottom - 1], 0, fill=None)
         # tinted geomean strip
         strip = [x0 + 14, gy + 4, x1 - 14, bottom - 14]
-        cv.rrect(strip, 16, fill=hexrgb("#F8FAFC") + (255,), outline=hexrgb(C["line"]) + (255,), width=1)
+        cv.rrect(strip, 16, fill=hexrgb("#FFFBEB") + (255,), outline=hexrgb(C["rt_edge"]) + (255,), width=1)
         cv.text((x0 + 30, gy + 24), "Geomean speedup", 17, 700, C["slate"], anchor="lm")
         cv.text((x0 + 30, gy + 44), "across these 4 workloads", 13.5, 500, C["muted"], anchor="lm")
         draw_pill(cv, x1 - 26, gy + 34, col["geo"], ps)
@@ -361,20 +363,16 @@ def rich_line(cv, x, y, line, size, weight, color):
         if i % 2 == 1:
             cs = size * 0.88
             w = cv.width(p, cs, 500, mono=True)
-            cv.rrect([x - 1, y - cs * 0.82, x + w + 11, y + cs * 0.4], 6, fill=hexrgb("#EEF2FF") + (255,), outline=hexrgb("#E0E7FF") + (255,), width=1)
-            cv.text((x + 5, y), p, cs, 500, "#4338CA", anchor="ls", mono=True)
+            cv.rrect([x - 1, y - cs * 0.82, x + w + 11, y + cs * 0.4], 6, fill=hexrgb("#FFFBEB") + (255,), outline=hexrgb(C["rt_edge"]) + (255,), width=1)
+            cv.text((x + 5, y), p, cs, 500, C["rt_text"], anchor="ls", mono=True)
             x += w + 14
         else:
             x += cv.text((x, y), p, size, weight, color, anchor="ls")
     return x
 
 PASTEL = [
-    ("#EEF2FF", "#4F46E5", "#C7D2FE"),  # indigo
-    ("#ECFDF5", "#059669", "#A7F3D0"),  # emerald
-    ("#FFFBEB", "#D97706", "#FDE68A"),  # amber
-    ("#F0F9FF", "#0284C7", "#BAE6FD"),  # sky
-    ("#F5F3FF", "#7C3AED", "#DDD6FE"),  # violet
-]
+    ("#FEF3C7", "#B45309", "#FDE68A"),
+] * 5
 
 def icon_badge(cv, x, y, size, idx, label):
     fill, fg, border = PASTEL[idx]
