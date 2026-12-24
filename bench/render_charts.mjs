@@ -5,26 +5,23 @@
 //   node bench/render_charts.mjs --rattledb bench/rattledb.json
 //   node bench/render_charts.mjs --sqlite bench/sqlite-baseline.json --rattledb bench/rattledb.json --out bench/charts
 //
-// Renders four 1600x900 PNGs (drawn at 2x and downsampled for crisp text, via
-// Pillow in bench/render_charts_draw.py; deterministic, no browser needed):
-//   x-card-1-overview.png  core SQL throughput (WAL NORMAL)
-//   x-card-2-modes.png     :memory: vs WAL NORMAL vs WAL FULL
-//   x-card-3-stack.png     inside RattleDB (static, real facts)
-//   x-card-4-footprint.png binary size, peak memory, on-disk size and cold startup
-//                          (from bench/footprint.json, written by bench/measure_footprint.mjs)
+// Renders four 3200x1800 (1600x900 @2x retina, 16:9) PNGs via HTML/CSS + Chromium
+// (bench/render_charts_html.mjs) in X posting order:
+//   x-card-1-summary.png    standalone summary: overall speed, per-mode speed, footprint and startup
+//   x-card-2-speed.png      core SQL throughput (WAL NORMAL)
+//   x-card-3-footprint.png  binary size, peak memory, on-disk size and cold startup
+//                           (from bench/footprint.json, written by bench/measure_footprint.mjs)
+//   x-card-4-modes.png      :memory: vs WAL NORMAL vs WAL FULL
+//   x-card-5-inside.png     inside RattleDB: pipeline and verification / developer stat tiles
+// Superseded filenames from earlier card orders are removed from the output directory.
 //
 // Accepts both benchmark JSON layouts:
 //   sqlite_bench.c : modes.<mode>.results[].{benchmark, ops_per_sec}
 //   rattledb bench : modes.<mode>.results[].{name, ops_per_sec}
-//
-// In --placeholder mode the RattleDB numbers are illustrative examples derived
-// from the SQLite baseline, and cards 1 and 2 carry a prominent
-// "PLACEHOLDER DATA · PREVIEW" badge, an EXAMPLE tag on every speedup pill, and
-// a placeholder note in the footer. Passing --rattledb <json> removes all of them.
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { renderAllCards } from "./render_charts_html.mjs";
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const USAGE = [
@@ -32,14 +29,14 @@ const USAGE = [
   "",
   "  --sqlite <file.json>    SQLite benchmark JSON (default bench/sqlite-baseline.json).",
   "  --rattledb <file.json>  Real RattleDB benchmark JSON. Renders measured numbers, no badge.",
-  "  --placeholder           Use example RattleDB numbers derived from the SQLite baseline",
-  "                          and mark cards 1 and 2 as PLACEHOLDER DATA · PREVIEW.",
-  "  --footprint <file.json> Footprint JSON for card 4 (default bench/footprint.json). Card 4 is\n                          rendered only when this file exists.",
+  "  --placeholder           Use example RattleDB numbers derived from the SQLite baseline.",
+  "  --footprint <file.json> Footprint JSON for cards 1 and 3 (default bench/footprint.json). Cards 1 and 3 are",
+  "                          rendered only when this file exists.",
   "  --out <dir>             Output directory (default bench/charts).",
   "  -h, --help              Show this help.",
   "",
   "With neither --rattledb nor --placeholder, placeholder mode is used (with a warning).",
-  "Requires python3 with Pillow and numpy.",
+  "Requires playwright-core + Chromium/Chrome.",
 ].join("\n");
 
 function fail(msg, code = 2) { console.error("error: " + msg); process.exit(code); }
@@ -89,7 +86,6 @@ function loadBench(file, who) {
 const sq = loadBench(o.sqlite, "SQLite");
 const SQLITE_VERSION = sq.json.sqlite_version ?? "3.55.0";
 
-// Illustrative example multipliers per workload (placeholder mode only).
 const EXAMPLE_FACTOR = {
   insert_bulk_txn_100k: 1.34,
   select_point_pk: 1.72,
@@ -159,7 +155,7 @@ const card2 = {
     return { title, desc, items, geo };
   }),
 };
-// Headline speedups for the title-area callouts: geometric mean of RattleDB / SQLite ops/sec.
+
 function geomeanSummary(modes) {
   const ratios = [];
   let complete = true;
@@ -173,9 +169,15 @@ function geomeanSummary(modes) {
   const geo = complete && ratios.length ? Math.exp(ratios.reduce((a, x) => a + Math.log(x), 0) / ratios.length) : null;
   return { geo, pairs: ratios.length, wins: ratios.filter((x) => x > 1.005).length, modes: modes.length };
 }
+
 const summary = {
   wal_normal: geomeanSummary(["wal_normal"]),
   overall: geomeanSummary(MODES.map(([mode]) => mode)),
+  by_mode: {
+    memory: geomeanSummary(["memory"]),
+    wal_normal: geomeanSummary(["wal_normal"]),
+    wal_full: geomeanSummary(["wal_full"]),
+  },
 };
 
 const card3 = {
@@ -201,14 +203,10 @@ if (existsSync(o.footprint)) {
 } else if (o.footprintExplicit) {
   fail("footprint JSON not found: " + o.footprint);
 } else {
-  console.error("note: " + path.relative(process.cwd(), o.footprint) + " not found (run: node bench/measure_footprint.mjs); skipping card 4");
+  console.error("note: " + path.relative(process.cwd(), o.footprint) + " not found (run: node bench/measure_footprint.mjs); skipping footprint card");
 }
 
 const spec = { out: path.resolve(o.out), placeholder: PLACEHOLDER, sqlite_version: SQLITE_VERSION, summary, cards: { card1, card2, card3, card4 } };
-const py = spawnSync(process.env.PYTHON ?? "python3", [path.join(BENCH_DIR, "render_charts_draw.py")], {
-  input: JSON.stringify(spec), encoding: "utf8", timeout: 120000,
-});
-if (py.error || py.status !== 0) fail("rasterizer failed: " + (py.error?.message ?? "exit " + py.status) + (py.stderr ? "\n" + py.stderr : ""), 1);
-process.stdout.write(py.stdout);
+await renderAllCards(spec);
 if (PLACEHOLDER) console.log("Mode: PLACEHOLDER — RattleDB numbers are examples derived from " + path.basename(o.sqlite) + ", not measurements.");
 else console.log("Mode: real RattleDB data from " + o.rattledb);
