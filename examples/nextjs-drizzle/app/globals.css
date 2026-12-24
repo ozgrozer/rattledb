@@ -122,10 +122,17 @@ button {
   flex: 1;
   overflow-y: auto;
   padding: 4px 8px 8px;
+  display: flex;
+  flex-direction: column;
 }
 
 .list-empty {
-  margin: 24px 8px;
+  /* Fill the list pane so the message sits centered vertically and horizontally. */
+  flex: 1;
+  margin: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   text-align: center;
   color: var(--muted);
   font-size: 13px;
