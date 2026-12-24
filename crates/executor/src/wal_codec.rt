@@ -388,14 +388,15 @@ pub fn encode_insert_from_table_into(table: &Table, slot: usize, pk: i64, buf: &
                 }
                 DataType::Text => {
                     buf.push(3);
-                    let t = table.store.columns[c].get_text_string(slot);
-                    push_str(buf, &t);
+                    let blen = table.store.columns[c].text_byte_len(slot);
+                    push_u32(buf, blen as u32);
+                    table.store.columns[c].append_text_bytes_to(slot, buf);
                 }
                 DataType::Blob => {
                     buf.push(4);
-                    let b = table.store.columns[c].get_blob_vec(slot);
-                    push_u32(buf, b.len() as u32);
-                    buf.extend_from_slice(&b);
+                    let blen = table.store.columns[c].blob_byte_len(slot);
+                    push_u32(buf, blen as u32);
+                    table.store.columns[c].append_blob_bytes_to(slot, buf);
                 }
             }
         }
@@ -550,6 +551,9 @@ fn apply_single_record(db: &mut Database, rec: &WalRecord) -> Result<(), String>
         WalRecordKind::UpdateIntBatch => {
             let (table, col_idx, pairs) = decode_update_int_batch(&rec.payload)?;
             db.apply_wal_update_int_batch(&table, col_idx, &pairs)
+        }
+        WalRecordKind::InsertBatch => {
+            replay_insert_batch(db, &rec.payload)
         }
         WalRecordKind::Commit | WalRecordKind::Checkpoint => Ok(()),
     }
@@ -1008,5 +1012,171 @@ pub fn checkpoint_database(db: &mut Database) -> Result<(), String> {
     db.wal
         .checkpoint_truncate()
         .map_err(|e| format!("wal checkpoint truncate failed: {:?}", e))?;
+    Ok(())
+}
+
+/// Begins a compact batched INSERT WAL record in `buf`.
+/// Format:
+///   table_name: u32 len + bytes
+///   count: u32 LE (patched on finish)
+///   ncols: u32 LE
+///   count x { delta_pk: varint_i64, ncols x { tag: u8, payload } }
+///   For tag=3 (Text): shared_prefix: u8, rem_len: varint_u64, rem_bytes
+/// Returns the byte offset of the 4-byte `count` field.
+pub fn begin_insert_batch(table: &Table, buf: &mut Vec<u8>) -> usize {
+    buf.clear();
+    push_str(buf, &table.schema.name);
+    let count_off = buf.len();
+    push_u32(buf, 0);
+    push_u32(buf, table.schema.columns.len() as u32);
+    count_off
+}
+
+#[inline]
+pub fn append_insert_batch_row(
+    table: &Table,
+    slot: usize,
+    pk: i64,
+    prev_pk: i64,
+    prev_slot: Option<usize>,
+    buf: &mut Vec<u8>,
+) {
+    push_varint_i64(buf, pk.wrapping_sub(prev_pk));
+    let ncols = table.schema.columns.len();
+    let mut c = 0;
+    while c < ncols {
+        if table.store.is_null(c, slot) {
+            buf.push(0);
+        } else {
+            match table.schema.columns[c].data_type {
+                DataType::Integer => {
+                    buf.push(1);
+                    let v = table.store.columns[c].get_int(slot);
+                    push_varint_i64(buf, v);
+                }
+                DataType::Real => {
+                    buf.push(2);
+                    let v = table.store.real_slice(c).map(|sl| sl[slot]).unwrap_or(0.0);
+                    push_u64(buf, v.to_bits());
+                }
+                DataType::Text => {
+                    buf.push(3);
+                    let shared = match prev_slot {
+                        Some(ps) => {
+                            if !table.store.is_null(c, ps) {
+                                table.store.columns[c].text_common_prefix_len(ps, slot)
+                            } else {
+                                0
+                            }
+                        }
+                        None => 0,
+                    };
+                    let blen = table.store.columns[c].text_byte_len(slot);
+                    let rem = if blen > shared { blen - shared } else { 0 };
+                    buf.push(shared as u8);
+                    push_varint_u64(buf, rem as u64);
+                    table.store.columns[c].append_text_bytes_from_to(slot, shared, buf);
+                }
+                DataType::Blob => {
+                    buf.push(4);
+                    let blen = table.store.columns[c].blob_byte_len(slot);
+                    push_varint_u64(buf, blen as u64);
+                    table.store.columns[c].append_blob_bytes_to(slot, buf);
+                }
+            }
+        }
+        c += 1;
+    }
+}
+
+pub fn finish_insert_batch(buf: &mut Vec<u8>, count_off: usize, count: u32) {
+    let b = count.to_le_bytes();
+    buf[count_off] = b[0];
+    buf[count_off + 1] = b[1];
+    buf[count_off + 2] = b[2];
+    buf[count_off + 3] = b[3];
+}
+
+fn replay_insert_batch(db: &mut Database, data: &[u8]) -> Result<(), String> {
+    let mut cur = Cursor::new(data);
+    let table_name = cur.read_str()?;
+    let count = cur.read_u32()? as usize;
+    let ncols = cur.read_u32()? as usize;
+    let mut pos = cur.pos;
+    let mut row: Row = Vec::with_capacity(ncols);
+    let mut prev_texts: Vec<Vec<u8>> = Vec::with_capacity(ncols);
+    let mut ci = 0;
+    while ci < ncols {
+        prev_texts.push(Vec::new());
+        ci += 1;
+    }
+    let mut prev_pk: i64 = 0;
+    let mut r = 0;
+    while r < count {
+        let delta_pk = read_varint_i64(data, &mut pos)?;
+        let pk = prev_pk.wrapping_add(delta_pk);
+        prev_pk = pk;
+        row.clear();
+        let mut c = 0;
+        while c < ncols {
+            if pos >= data.len() {
+                return Err("unexpected EOF in insert batch".to_string());
+            }
+            let tag = data[pos];
+            pos += 1;
+            match tag {
+                0 => {
+                    prev_texts[c].clear();
+                    row.push(Value::Null);
+                }
+                1 => {
+                    let v = read_varint_i64(data, &mut pos)?;
+                    row.push(Value::Integer(v));
+                }
+                2 => {
+                    if pos + 8 > data.len() {
+                        return Err("unexpected EOF reading real in insert batch".to_string());
+                    }
+                    let bits = read_u64_le(data, pos);
+                    pos += 8;
+                    row.push(Value::Real(f64::from_bits(bits)));
+                }
+                3 => {
+                    if pos >= data.len() {
+                        return Err("unexpected EOF reading text prefix in insert batch".to_string());
+                    }
+                    let shared = data[pos] as usize;
+                    pos += 1;
+                    let rem = read_varint_u64(data, &mut pos)? as usize;
+                    if pos + rem > data.len() {
+                        return Err("unexpected EOF reading text in insert batch".to_string());
+                    }
+                    if shared > prev_texts[c].len() {
+                        return Err("corrupt text prefix len in insert batch".to_string());
+                    }
+                    prev_texts[c].truncate(shared);
+                    prev_texts[c].extend_from_slice(&data[pos..pos + rem]);
+                    pos += rem;
+                    let s = std::str::from_utf8(&prev_texts[c])
+                        .map_err(|_| "invalid utf8 in insert batch".to_string())?
+                        .to_string();
+                    row.push(Value::Text(s));
+                }
+                4 => {
+                    let blen = read_varint_u64(data, &mut pos)? as usize;
+                    if pos + blen > data.len() {
+                        return Err("unexpected EOF reading blob in insert batch".to_string());
+                    }
+                    let b = data[pos..pos + blen].to_vec();
+                    pos += blen;
+                    row.push(Value::Blob(b));
+                }
+                _ => return Err(format!("unknown value tag {} in insert batch", tag)),
+            }
+            c += 1;
+        }
+        db.apply_wal_insert(&table_name, pk, &row)?;
+        r += 1;
+    }
     Ok(())
 }

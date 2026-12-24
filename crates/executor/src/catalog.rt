@@ -428,6 +428,7 @@ impl Table {
             return Value::Null;
         }
         match &self.store.columns[col] {
+            btree::ColumnStore::DenseSeq { base, .. } => Value::Integer(base.wrapping_add(slot as i64)),
             btree::ColumnStore::Int32(v) => Value::Integer(v[slot] as i64),
             btree::ColumnStore::Int64(v) => Value::Integer(v[slot]),
             btree::ColumnStore::Real(v) => Value::Real(v[slot]),

@@ -43,6 +43,12 @@ pub struct Database {
     pub last_insert_rowid: i64,
     pub(crate) replaying: bool,
     pub(crate) wal_scratch: Vec<u8>,
+    pub(crate) wal_ins_buf: Vec<u8>,
+    pub(crate) wal_ins_table: usize,
+    pub(crate) wal_ins_count: u32,
+    pub(crate) wal_ins_count_off: usize,
+    pub(crate) wal_ins_prev_pk: i64,
+    pub(crate) wal_ins_prev_slot: Option<usize>,
 }
 
 impl Database {
@@ -66,6 +72,12 @@ impl Database {
             last_insert_rowid: 0,
             replaying: false,
             wal_scratch: Vec::with_capacity(256),
+            wal_ins_buf: Vec::new(),
+            wal_ins_table: 0,
+            wal_ins_count: 0,
+            wal_ins_count_off: 0,
+            wal_ins_prev_pk: 0,
+            wal_ins_prev_slot: None,
         }
     }
 
@@ -95,6 +107,12 @@ impl Database {
             last_insert_rowid: 0,
             replaying: false,
             wal_scratch: Vec::with_capacity(256),
+            wal_ins_buf: Vec::new(),
+            wal_ins_table: 0,
+            wal_ins_count: 0,
+            wal_ins_count_off: 0,
+            wal_ins_prev_pk: 0,
+            wal_ins_prev_slot: None,
         };
         db.replaying = true;
         let loaded_rdb2 = wal_codec::load_rdb2_snapshot(&mut db, path);
@@ -118,7 +136,33 @@ impl Database {
         Ok(db)
     }
 
+    pub(crate) fn flush_wal_insert_batch(&mut self) -> Result<(), String> {
+        if self.wal_ins_count == 0 {
+            return Ok(());
+        }
+        wal_codec::finish_insert_batch(&mut self.wal_ins_buf, self.wal_ins_count_off, self.wal_ins_count);
+        self.wal
+            .append(WalRecordKind::InsertBatch, &self.wal_ins_buf)
+            .map_err(|e| format!("wal append insert batch error: {:?}", e))?;
+        self.wal_ins_count = 0;
+        self.wal_ins_prev_pk = 0;
+        self.wal_ins_prev_slot = None;
+        self.wal_ins_buf.clear();
+        Ok(())
+    }
+
+    pub(crate) fn discard_wal_insert_batch(&mut self) {
+        self.wal_ins_count = 0;
+        self.wal_ins_prev_pk = 0;
+        self.wal_ins_prev_slot = None;
+        self.wal_ins_buf = Vec::new();
+    }
+
     pub(crate) fn commit_wal_and_maybe_checkpoint(&mut self) -> Result<(), String> {
+        self.flush_wal_insert_batch()?;
+        if !self.in_txn && self.wal_ins_buf.capacity() > 0 {
+            self.wal_ins_buf = Vec::new();
+        }
         self.wal
             .commit()
             .map_err(|e| format!("wal commit error: {:?}", e))?;
@@ -129,6 +173,7 @@ impl Database {
     }
 
     pub fn checkpoint(&mut self) -> Result<(), String> {
+        self.flush_wal_insert_batch()?;
         wal_codec::checkpoint_database(self)
     }
 
@@ -436,6 +481,14 @@ impl Database {
         stmt: &PreparedStmt,
         params: &[ParamVal],
     ) -> Result<QueryResult, String> {
+        if self.wal_ins_count > 0 {
+            match &stmt.plan {
+                Plan::Insert { .. } | Plan::Rollback => {}
+                _ => {
+                    self.flush_wal_insert_batch()?;
+                }
+            }
+        }
         match &stmt.plan {
             Plan::CreateTable(c) => self.exec_create_table(c),
             Plan::DropTable(d) => self.exec_drop_table(d),
@@ -945,7 +998,7 @@ impl Database {
                                 word &= word - 1;
                                 let s = base + tz;
                                 table.store.alive[s] = 0;
-                                if !in_txn {
+                                if !in_txn && table.store.free_slots.len() < 4096 {
                                     table.store.free_slots.push(s as u32);
                                 }
                             }
@@ -1182,13 +1235,22 @@ impl Database {
             };
             self.tables[idx] = None;
             if self.table_names.is_empty() {
-                self.tables.clear();
-                self.free_table_slots.clear();
+                if self.tables.capacity() > 16 {
+                    self.tables = Vec::new();
+                    self.free_table_slots = Vec::new();
+                    std::alloc::release_kept();
+                } else {
+                    self.tables.clear();
+                    self.free_table_slots.clear();
+                    if had_rows {
+                        std::alloc::release_kept();
+                    }
+                }
             } else {
                 self.free_table_slots.push(idx);
-            }
-            if had_rows {
-                std::alloc::release_kept();
+                if had_rows {
+                    std::alloc::release_kept();
+                }
             }
             let mut drop_keys = Vec::new();
             for (k, (tidx, _)) in self.index_names.iter() {
@@ -1424,13 +1486,39 @@ impl Database {
         }
 
         if write_wal {
-            if let Some(Some(ref table)) = self.tables.get(table_idx) {
-                wal_codec::encode_insert_from_table_into(table, inserted_slot, pk, &mut self.wal_scratch);
-            }
-            self.wal
-                .append(WalRecordKind::Insert, &self.wal_scratch)
-                .map_err(|e| format!("wal append error: {:?}", e))?;
-            if !self.in_txn {
+            if self.in_txn {
+                if self.wal_ins_count > 0 && (self.wal_ins_table != table_idx || self.wal_ins_buf.len() >= 28_000) {
+                    self.flush_wal_insert_batch()?;
+                }
+                if self.wal_ins_count == 0 {
+                    if self.wal_ins_buf.capacity() < 32_768 {
+                        self.wal_ins_buf = Vec::with_capacity(32_768);
+                    }
+                    if let Some(Some(ref table)) = self.tables.get(table_idx) {
+                        self.wal_ins_count_off = wal_codec::begin_insert_batch(table, &mut self.wal_ins_buf);
+                    }
+                    self.wal_ins_table = table_idx;
+                }
+                if let Some(Some(ref table)) = self.tables.get(table_idx) {
+                    wal_codec::append_insert_batch_row(
+                        table,
+                        inserted_slot,
+                        pk,
+                        self.wal_ins_prev_pk,
+                        self.wal_ins_prev_slot,
+                        &mut self.wal_ins_buf,
+                    );
+                }
+                self.wal_ins_prev_pk = pk;
+                self.wal_ins_prev_slot = Some(inserted_slot);
+                self.wal_ins_count += 1;
+            } else {
+                if let Some(Some(ref table)) = self.tables.get(table_idx) {
+                    wal_codec::encode_insert_from_table_into(table, inserted_slot, pk, &mut self.wal_scratch);
+                }
+                self.wal
+                    .append(WalRecordKind::Insert, &self.wal_scratch)
+                    .map_err(|e| format!("wal append error: {:?}", e))?;
                 self.commit_wal_and_maybe_checkpoint()?;
             }
         }
@@ -1441,6 +1529,7 @@ impl Database {
     }
 
     fn exec_rollback(&mut self) -> Result<QueryResult, String> {
+        self.discard_wal_insert_batch();
         meta::rollback_undo_to(self, 0);
         self.in_txn = false;
         self.implicit_txn = false;

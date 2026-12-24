@@ -337,6 +337,11 @@ pub struct BPlusTree {
     rightmost_leaf: u32,
     max_key: i64,
     has_max: bool,
+    // Fast path for contiguous monotonic keys: key = dense_base + slot for slot in 0..dense_cap.
+    dense: bool,
+    dense_base: i64,
+    dense_cap: u32,
+    dense_deleted: Option<Vec<u64>>,
 }
 
 impl BPlusTree {
@@ -350,6 +355,44 @@ impl BPlusTree {
             rightmost_leaf: NONE_NODE,
             max_key: 0,
             has_max: false,
+            dense: true,
+            dense_base: 0,
+            dense_cap: 0,
+            dense_deleted: None,
+        }
+    }
+
+    #[inline]
+    pub fn is_dense(&self) -> bool {
+        self.dense
+    }
+
+    pub fn sync_dense_from_alive(&mut self, alive: &[u8]) {
+        if !self.dense {
+            return;
+        }
+        let cap = (self.dense_cap as usize).min(alive.len());
+        let mut live: usize = 0;
+        let words = (cap + 63) >> 6;
+        let mut bits = vec![0u64; words];
+        let mut i = 0;
+        while i < cap {
+            if alive[i] != 0 {
+                live += 1;
+            } else {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+            i += 1;
+        }
+        self.len = live;
+        if live == 0 {
+            self.dense_cap = 0;
+            self.dense_base = 0;
+            self.dense_deleted = None;
+        } else if live == cap {
+            self.dense_deleted = None;
+        } else {
+            self.dense_deleted = Some(bits);
         }
     }
 
@@ -370,6 +413,37 @@ impl BPlusTree {
         self.rightmost_leaf = NONE_NODE;
         self.max_key = 0;
         self.has_max = false;
+        self.dense = true;
+        self.dense_base = 0;
+        self.dense_cap = 0;
+        self.dense_deleted = None;
+    }
+
+    fn materialize_dense(&mut self) {
+        if !self.dense {
+            return;
+        }
+        let base = self.dense_base;
+        let cap = self.dense_cap as usize;
+        let del = self.dense_deleted.take();
+        self.dense = false;
+        self.dense_base = 0;
+        self.dense_cap = 0;
+        self.len = 0;
+        let mut i = 0;
+        while i < cap {
+            let is_del = match &del {
+                None => false,
+                Some(bits) => {
+                    let w = i >> 6;
+                    w < bits.len() && ((bits[w] >> (i & 63)) & 1) != 0
+                }
+            };
+            if !is_del {
+                let _ = self.insert_tree(base.wrapping_add(i as i64), i as u32);
+            }
+            i += 1;
+        }
     }
 
     fn find_leaf(&self, key: i64) -> u32 {
@@ -388,9 +462,27 @@ impl BPlusTree {
         }
     }
 
+    #[inline]
     pub fn get(&self, key: i64) -> Option<u32> {
         if self.len == 0 {
             return None;
+        }
+        if self.dense {
+            if self.dense_cap == 0 || key < self.dense_base {
+                return None;
+            }
+            let off = (key as u64).wrapping_sub(self.dense_base as u64);
+            if off >= (self.dense_cap as u64) {
+                return None;
+            }
+            if let Some(ref bits) = self.dense_deleted {
+                let idx = off as usize;
+                let w = idx >> 6;
+                if w < bits.len() && ((bits[w] >> (idx & 63)) & 1) != 0 {
+                    return None;
+                }
+            }
+            return Some(off as u32);
         }
         let leaf_idx = self.find_leaf(key);
         let leaf = &self.leaves[leaf_idx as usize];
@@ -402,7 +494,52 @@ impl BPlusTree {
         }
     }
 
+    #[inline]
     pub fn insert(&mut self, key: i64, val: u32) -> Option<u32> {
+        if self.dense {
+            if self.dense_cap == 0 && val == 0 {
+                self.dense_base = key;
+                self.dense_cap = 1;
+                self.len = 1;
+                return None;
+            }
+            if val == self.dense_cap && self.dense_cap < u32::MAX {
+                if let Some(expected) = self.dense_base.checked_add(self.dense_cap as i64) {
+                    if key == expected {
+                        self.dense_cap += 1;
+                        self.len += 1;
+                        if let Some(ref mut bits) = self.dense_deleted {
+                            let need = ((self.dense_cap as usize) + 63) >> 6;
+                            if bits.len() < need {
+                                bits.resize(need, 0u64);
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+            if self.dense_cap > 0 && key >= self.dense_base {
+                let off = (key as u64).wrapping_sub(self.dense_base as u64);
+                if off < (self.dense_cap as u64) && val == (off as u32) {
+                    let idx = off as usize;
+                    if let Some(ref mut bits) = self.dense_deleted {
+                        let w = idx >> 6;
+                        let mask = 1u64 << (idx & 63);
+                        if w < bits.len() && (bits[w] & mask) != 0 {
+                            bits[w] &= !mask;
+                            self.len += 1;
+                            return None;
+                        }
+                    }
+                    return Some(val);
+                }
+            }
+            self.materialize_dense();
+        }
+        self.insert_tree(key, val)
+    }
+
+    fn insert_tree(&mut self, key: i64, val: u32) -> Option<u32> {
         if self.root == NONE_NODE {
             let mut leaf = LeafNode::new();
             leaf.push_back(key, val);
@@ -598,6 +735,38 @@ impl BPlusTree {
         if self.len == 0 {
             return None;
         }
+        if self.dense {
+            if self.dense_cap == 0 || key < self.dense_base {
+                return None;
+            }
+            let off = (key as u64).wrapping_sub(self.dense_base as u64);
+            if off >= (self.dense_cap as u64) {
+                return None;
+            }
+            let idx = off as usize;
+            let w = idx >> 6;
+            let mask = 1u64 << (idx & 63);
+            if self.dense_deleted.is_none() {
+                let words = ((self.dense_cap as usize) + 63) >> 6;
+                self.dense_deleted = Some(vec![0u64; words]);
+            }
+            if let Some(ref mut bits) = self.dense_deleted {
+                if w >= bits.len() {
+                    bits.resize(w + 1, 0u64);
+                }
+                if (bits[w] & mask) != 0 {
+                    return None;
+                }
+                bits[w] |= mask;
+            }
+            self.len -= 1;
+            if self.len == 0 {
+                self.dense_cap = 0;
+                self.dense_base = 0;
+                self.dense_deleted = None;
+            }
+            return Some(off as u32);
+        }
         let leaf_idx = self.find_leaf(key);
         let leaf = &mut self.leaves[leaf_idx as usize];
         let pos = leaf.lower_bound(key);
@@ -615,6 +784,45 @@ impl BPlusTree {
 
     pub fn range_slots(&self, lo: i64, hi: i64, out: &mut Vec<u32>) {
         if lo > hi || self.len == 0 {
+            return;
+        }
+        if self.dense {
+            if self.dense_cap == 0 || hi < self.dense_base {
+                return;
+            }
+            let max_k = self.dense_base.saturating_add((self.dense_cap - 1) as i64);
+            if lo > max_k {
+                return;
+            }
+            let start = if lo <= self.dense_base {
+                0usize
+            } else {
+                ((lo as u64).wrapping_sub(self.dense_base as u64)) as usize
+            };
+            let end = if hi >= max_k {
+                (self.dense_cap - 1) as usize
+            } else {
+                ((hi as u64).wrapping_sub(self.dense_base as u64)) as usize
+            };
+            match &self.dense_deleted {
+                None => {
+                    let mut i = start;
+                    while i <= end {
+                        out.push(i as u32);
+                        i += 1;
+                    }
+                }
+                Some(bits) => {
+                    let mut i = start;
+                    while i <= end {
+                        let w = i >> 6;
+                        if w >= bits.len() || ((bits[w] >> (i & 63)) & 1) == 0 {
+                            out.push(i as u32);
+                        }
+                        i += 1;
+                    }
+                }
+            }
             return;
         }
         let mut leaf_idx = self.find_leaf(lo);
@@ -642,6 +850,45 @@ impl BPlusTree {
 
     pub fn range_each<F: FnMut(i64, u32)>(&self, lo: i64, hi: i64, mut f: F) {
         if lo > hi || self.len == 0 {
+            return;
+        }
+        if self.dense {
+            if self.dense_cap == 0 || hi < self.dense_base {
+                return;
+            }
+            let max_k = self.dense_base.saturating_add((self.dense_cap - 1) as i64);
+            if lo > max_k {
+                return;
+            }
+            let start = if lo <= self.dense_base {
+                0usize
+            } else {
+                ((lo as u64).wrapping_sub(self.dense_base as u64)) as usize
+            };
+            let end = if hi >= max_k {
+                (self.dense_cap - 1) as usize
+            } else {
+                ((hi as u64).wrapping_sub(self.dense_base as u64)) as usize
+            };
+            match &self.dense_deleted {
+                None => {
+                    let mut i = start;
+                    while i <= end {
+                        f(self.dense_base.wrapping_add(i as i64), i as u32);
+                        i += 1;
+                    }
+                }
+                Some(bits) => {
+                    let mut i = start;
+                    while i <= end {
+                        let w = i >> 6;
+                        if w >= bits.len() || ((bits[w] >> (i & 63)) & 1) == 0 {
+                            f(self.dense_base.wrapping_add(i as i64), i as u32);
+                        }
+                        i += 1;
+                    }
+                }
+            }
             return;
         }
         let mut leaf_idx = self.find_leaf(lo);

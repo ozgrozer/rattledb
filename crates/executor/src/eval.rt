@@ -865,6 +865,7 @@ pub fn max_to_front(arr: &mut [(i64, usize)]) {
 
 pub fn read_col_i64(table: &Table, col: usize, slot: usize) -> i64 {
     match &table.store.columns[col] {
+        ColumnStore::DenseSeq { base, .. } => base.wrapping_add(slot as i64),
         ColumnStore::Int32(v) => v[slot] as i64,
         ColumnStore::Int64(v) => v[slot],
         ColumnStore::Real(v) => v[slot] as i64,
@@ -1946,6 +1947,7 @@ pub fn cmp_col_slots(table: &Table, col: usize, a: usize, b: usize) -> std::cmp:
         return std::cmp::Ordering::Greater;
     }
     match &table.store.columns[col] {
+        ColumnStore::DenseSeq { base, .. } => base.wrapping_add(a as i64).cmp(&base.wrapping_add(b as i64)),
         ColumnStore::Int32(v) => v[a].cmp(&v[b]),
         ColumnStore::Int64(v) => v[a].cmp(&v[b]),
         ColumnStore::Real(v) => {

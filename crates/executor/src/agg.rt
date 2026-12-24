@@ -953,6 +953,15 @@ pub fn run_aggregate(
 /// 4-way unrolled integer column sum over contiguous i32 or i64 slice.
 pub fn sum_int_column(slice: btree::IntSlice<'_>, alive: &[u8], nulls: &Option<Vec<u64>>) -> i64 {
     match (slice, nulls) {
+        (btree::IntSlice::DenseSeq(base, n), None) => {
+            let mut total: i64 = 0;
+            let mut i: usize = 0;
+            while i < n {
+                if alive[i] != 0 { total = total.wrapping_add(base.wrapping_add(i as i64)); }
+                i += 1;
+            }
+            total
+        }
         (btree::IntSlice::I32(sl), None) => {
             let n = sl.len();
             let mut s0: i64 = 0;
