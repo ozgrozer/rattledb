@@ -9,25 +9,34 @@ crash recovery, savepoints, `RETURNING`, `ON CONFLICT`) and ships a local HTTP/J
 
 ## Benchmarks
 
-RattleDB is faster than SQLite 3.55.0 on **42 of 42** benchmark/mode pairs, with an overall
-geometric-mean speedup of **10.4×**. Per durability mode (geometric mean over the 14 benchmarks):
+The formally proved build (`bazel build //:rattledb`) is faster than SQLite 3.55.0 on **42 of 42**
+benchmark/mode pairs, with an overall geometric-mean speedup of **13.2×**, and uses less memory,
+less disk space, and a smaller static binary across every measured mode:
 
-| Mode | Geomean speedup vs SQLite 3.55.0 |
-| --- | --- |
-| `:memory:` | 11.07× |
-| WAL `synchronous=NORMAL` | 13.11× |
-| WAL `synchronous=FULL` | 7.74× |
+| Mode | Geomean speedup vs SQLite 3.55.0 | Peak RSS (100K rows) vs SQLite |
+| --- | --- | --- |
+| `:memory:` | 17.54× | 6.28 MiB vs 14.31 MiB (**2.28× smaller**) |
+| WAL `synchronous=NORMAL` | 14.25× | 6.71 MiB vs 6.91 MiB (**1.03× smaller**) |
+| WAL `synchronous=FULL` | 9.15× | 5.91 MiB vs 6.89 MiB (**1.17× smaller**) |
 
-Results are the median of 3 full runs pinned to one CPU core, on a 100K-row `users` table,
+Footprint highlights (proved static binary vs SQLite 3.55.0 static shell):
+
+- **Static CLI binary:** 1.51 MiB unstripped / 1.40 MiB stripped vs 3.26 / 3.04 MiB (**2.17× smaller**)
+- **On-disk 100K-row database (checkpointed):** 2.03 MiB (21.3 B/row) vs 4.60 MiB (48.2 B/row) (**2.26× smaller**)
+- **Cold startup (`SELECT 1`, median of 31):** 0.92 ms vs 1.18 ms (**1.29× faster**); startup RSS 1.74 MiB vs 2.89 MiB
+
+Speed results are the median of 3 full runs pinned to one CPU core on a 100K-row `users` table,
 against SQLite 3.55.0 compiled with `gcc -O3 -march=native` and prepared statements.
-See [bench/rattledb.json](bench/rattledb.json) for the full numbers and
-[bench/sqlite-baseline.md](bench/sqlite-baseline.md) for the SQLite baseline.
+See [bench/rattledb.json](bench/rattledb.json), [bench/footprint.json](bench/footprint.json), and
+[bench/sqlite-baseline.md](bench/sqlite-baseline.md) for the full numbers.
 
 ![RattleDB vs SQLite 3.55.0: core SQL throughput in WAL NORMAL mode](docs/images/x-card-1-overview.png)
 
 ![Durability modes: :memory:, WAL NORMAL and WAL FULL](docs/images/x-card-2-modes.png)
 
 ![Inside RattleDB: built in Rattle, verified contracts, SQLite-style SQL, Drizzle ORM, differential conformance suite](docs/images/x-card-3-stack.png)
+
+![RattleDB vs SQLite 3.55.0: binary size, peak memory, on-disk size, and cold startup](docs/images/x-card-4-footprint.png)
 
 ## Correctness and verification
 
