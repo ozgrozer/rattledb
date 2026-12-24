@@ -213,7 +213,13 @@ impl Database {
             Plan::InsertExt(ins) => drizzle_exec::exec_insert_ext(self, ins, params),
             Plan::UpdateReturning(upd) => drizzle_exec::exec_update_returning(self, upd, params),
             Plan::DeleteReturning(del) => drizzle_exec::exec_delete_returning(self, del, params),
-            Plan::SelectSqliteMaster(sel) => meta::exec_sqlite_master(self, sel, params),
+            Plan::SelectSqliteMaster(sel) => {
+                if sel.table.eq_ignore_ascii_case("sqlite_sequence") {
+                    meta::exec_sqlite_sequence(self, sel, params)
+                } else {
+                    meta::exec_sqlite_master(self, sel, params)
+                }
+            }
             Plan::SelectPointPk { .. }
             | Plan::SelectRangePk { .. }
             | Plan::SelectIntFilter { .. }
@@ -448,6 +454,21 @@ impl Database {
                     let mut failure: Option<String> = None;
                     while u < updates.len() {
                         let slot = updates[u].0;
+                        let mut nc = 0;
+                        while nc < updates[u].1.len() {
+                            let ci = updates[u].1[nc].0;
+                            if table.schema.columns[ci].not_null && matches!(updates[u].1[nc].1, Value::Null) {
+                                failure = Some(format!(
+                                    "NOT NULL constraint failed: {}.{}",
+                                    table.schema.name, table.schema.columns[ci].name
+                                ));
+                                break;
+                            }
+                            nc += 1;
+                        }
+                        if failure.is_some() {
+                            break;
+                        }
                         let old_row = table.read_full_row(slot);
                         table.index_remove_slot(slot);
                         let mut a = 0;
@@ -731,11 +752,15 @@ impl Database {
         }
         let schema = TableSchema::new(c.name.clone(), c.columns.clone());
         let mut table = Table::new(schema);
+        let mut auto_idx_num: usize = 1;
         let mut ci = 0;
         while ci < c.columns.len() {
-            if c.columns[ci].unique && !c.columns[ci].primary_key {
-                let idx_name = format!("sqlite_autoindex_{}_{}", c.name, ci + 1);
+            let needs_autoindex = (c.columns[ci].unique && !c.columns[ci].primary_key)
+                || (c.columns[ci].primary_key && table.schema.pk_col != Some(ci));
+            if needs_autoindex {
+                let idx_name = format!("sqlite_autoindex_{}_{}", c.name, auto_idx_num);
                 let _ = table.add_index(idx_name, ci, true);
+                auto_idx_num += 1;
             }
             ci += 1;
         }
@@ -912,15 +937,10 @@ impl Database {
                 match &values[i] {
                     Expr::Param(pidx) => {
                         if *pidx >= params.len() {
-                            table.store.delete_by_pk(pk);
-                            return Err(format!("missing parameter ?{}", pidx + 1));
-                        }
-                        match params[*pidx] {
-                            ParamVal::Int(v) => table.store.columns[ci].set_int(slot, v),
-                            ParamVal::Real(v) => table.store.columns[ci].set_real(slot, v),
-                            ParamVal::Text(s) => table.store.columns[ci].set_text(slot, s),
-                            ParamVal::Blob(b) => table.write_value(ci, slot, &Value::Blob(b.to_vec())),
-                            ParamVal::Null => table.store.set_null(ci, slot, true),
+                            table.store.set_null(ci, slot, true);
+                        } else {
+                            let pv = params[*pidx].to_value();
+                            table.write_value(ci, slot, &pv);
                         }
                     }
                     Expr::Literal(sql_parser::Literal::Integer(v)) => {

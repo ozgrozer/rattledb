@@ -186,7 +186,7 @@ fn eval_conflict_expr(
         Expr::Default => Ok(Value::Null),
         Expr::Param(idx) => {
             if *idx >= params.len() {
-                return Err(format!("missing parameter ?{}", idx + 1));
+                return Ok(Value::Null);
             }
             Ok(params[*idx].to_value())
         }
@@ -678,6 +678,17 @@ pub fn exec_update_returning(
 
         let updated_row = {
             let table = db.table_mut(table_idx)?;
+            let mut nc = 0;
+            while nc < assign_cols.len() {
+                let ci = assign_cols[nc];
+                if table.schema.columns[ci].not_null && matches!(new_vals[nc], Value::Null) {
+                    return Err(format!(
+                        "NOT NULL constraint failed: {}.{}",
+                        table.schema.name, table.schema.columns[ci].name
+                    ));
+                }
+                nc += 1;
+            }
             table.index_remove_slot(slot);
             let mut a = 0;
             while a < assign_cols.len() {

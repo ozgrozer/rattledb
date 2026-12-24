@@ -178,7 +178,7 @@ pub fn eval_row_value_expr(
         Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
-                return Err(format!("missing parameter ?{}", idx + 1));
+                return Ok(Value::Null);
             }
             Ok(params[*idx].to_value())
         }
@@ -232,7 +232,7 @@ pub fn eval_row_value_expr(
                 Ok(Value::Integer(if *negated { 1 } else { 0 }))
             }
         }
-        Expr::Like { expr, pattern, negated } => {
+        Expr::Like { expr, pattern, escape: _, negated } => {
             let v = eval_row_value_expr(schema, row, expr, params)?;
             let p = eval_row_value_expr(schema, row, pattern, params)?;
             if matches!(v, Value::Null) || matches!(p, Value::Null) {

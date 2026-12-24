@@ -201,7 +201,7 @@ fn test_pragma_table_info_and_sqlite_master() -> Result<(), String> {
         _ => return Err("expected rows for PRAGMA table_info".to_string()),
     }
 
-    match db.exec("SELECT type, name, tbl_name FROM sqlite_master WHERE type = 'table'")? {
+    match db.exec("SELECT type, name, tbl_name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")? {
         QueryResult::Rows { rows, .. } => {
             check(rows.len() == 1 && rows[0][1] == Value::Text("notes".to_string()), "sqlite_master lists notes table")?;
         }
@@ -217,7 +217,7 @@ fn test_pragma_table_info_and_sqlite_master() -> Result<(), String> {
 
     // ALTER TABLE RENAME TO
     db.exec("ALTER TABLE \"notes\" RENAME TO \"memos\"")?;
-    match db.exec("SELECT name FROM sqlite_master WHERE type = 'table'")? {
+    match db.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")? {
         QueryResult::Rows { rows, .. } => {
             check(rows.len() == 1 && rows[0][0] == Value::Text("memos".to_string()), "renamed table visible in sqlite_master")?;
         }

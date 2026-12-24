@@ -90,6 +90,7 @@ pub enum TokenKind {
     Then,
     Else,
     Cast,
+    Escape,
 
     // Identifiers and literals
     Ident(String),
@@ -468,6 +469,7 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "THEN" => TokenKind::Then,
         "ELSE" => TokenKind::Else,
         "CAST" => TokenKind::Cast,
+        "ESCAPE" => TokenKind::Escape,
         _ => TokenKind::Ident(word.to_string()),
     }
 }

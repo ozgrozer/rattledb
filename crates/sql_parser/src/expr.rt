@@ -67,9 +67,15 @@ impl Parser {
             }
             if self.eat(&TokenKind::Like) {
                 let pat = self.parse_additive()?;
+                let escape = if self.eat(&TokenKind::Escape) {
+                    Some(Box::new(self.parse_additive()?))
+                } else {
+                    None
+                };
                 return Ok(Expr::Like {
                     expr: Box::new(left),
                     pattern: Box::new(pat),
+                    escape,
                     negated: true,
                 });
             }
@@ -81,9 +87,15 @@ impl Parser {
 
         if self.eat(&TokenKind::Like) {
             let pat = self.parse_additive()?;
+            let escape = if self.eat(&TokenKind::Escape) {
+                Some(Box::new(self.parse_additive()?))
+            } else {
+                None
+            };
             return Ok(Expr::Like {
                 expr: Box::new(left),
                 pattern: Box::new(pat),
+                escape,
                 negated: false,
             });
         }
@@ -289,6 +301,10 @@ impl Parser {
             TokenKind::Total if *self.peek_next() == TokenKind::LParen => {
                 let (func, table, col) = self.parse_agg_args(AggFunc::Total, AggFunc::Total)?;
                 Ok(Expr::Aggregate { func, table, col })
+            }
+            TokenKind::Total => {
+                self.advance();
+                Ok(Expr::Column("total".to_string()))
             }
             TokenKind::Case => {
                 self.advance();

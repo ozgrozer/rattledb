@@ -173,7 +173,7 @@ fn eval_having_value_expr(
         Expr::CurrentTimestamp => Ok(Value::Text(crate::drizzle_exec::current_timestamp_utc())),
         Expr::Param(idx) => {
             if *idx >= params.len() {
-                return Err(format!("missing parameter ?{}", idx + 1));
+                return Ok(Value::Null);
             }
             Ok(params[*idx].to_value())
         }
@@ -243,7 +243,7 @@ fn eval_having_value_expr(
                 Ok(Value::Integer(if *negated { 1 } else { 0 }))
             }
         }
-        Expr::Like { expr, pattern, negated } => {
+        Expr::Like { expr, pattern, escape: _, negated } => {
             let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
             let p = eval_having_value_expr(schema, rows, group_indices, pattern, params)?;
             if matches!(v, Value::Null) || matches!(p, Value::Null) {
@@ -343,7 +343,7 @@ fn eval_having_bool_expr(
             }
             Ok(if *negated { !found } else { found })
         }
-        Expr::Like { expr, pattern, negated } => {
+        Expr::Like { expr, pattern, escape: _, negated } => {
             let v = eval_having_value_expr(schema, rows, group_indices, expr, params)?;
             let p = eval_having_value_expr(schema, rows, group_indices, pattern, params)?;
             match (v, p) {

@@ -291,15 +291,17 @@ impl ServerState {
             let stmt = parsed_stmts[k].clone();
             let params = &decoded[k].1;
             let method = decoded[k].2.as_str();
+            let is_read = matches!(&stmt, Statement::Select(_) | Statement::Pragma { .. });
             match self.db.exec_statement_with_params(stmt, params) {
                 Ok(qr) => {
                     if k > 0 {
                         results_json.push(',');
                     }
+                    let changes = if is_read { 0 } else { self.db.last_changes };
                     let one = format_query_result(
                         &qr,
                         method,
-                        self.db.last_changes,
+                        changes,
                         self.db.last_insert_rowid,
                     );
                     results_json.push_str(&one);

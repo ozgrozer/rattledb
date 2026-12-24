@@ -255,11 +255,28 @@ impl Parser {
 
     fn parse_column_def(&mut self) -> Result<ColumnDef, ParseError> {
         let col_name = self.expect_ident()?;
-        let data_type = match self.peek() {
+        let mut non_rowid_pk = false;
+        let data_type = match self.peek().clone() {
             TokenKind::Integer => { self.advance(); DataType::Integer }
-            TokenKind::Real => { self.advance(); DataType::Real }
-            TokenKind::Text => { self.advance(); DataType::Text }
-            TokenKind::Blob => { self.advance(); DataType::Blob }
+            TokenKind::Real => { self.advance(); non_rowid_pk = true; DataType::Real }
+            TokenKind::Text => { self.advance(); non_rowid_pk = true; DataType::Text }
+            TokenKind::Blob => { self.advance(); non_rowid_pk = true; DataType::Blob }
+            TokenKind::Ident(ref tname) => {
+                let up = tname.to_ascii_uppercase();
+                self.advance();
+                non_rowid_pk = true;
+                if up.contains("INT") || up == "SERIAL" || up == "NUMERIC" {
+                    DataType::Integer
+                } else if up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT") {
+                    DataType::Text
+                } else if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") {
+                    DataType::Real
+                } else if up.contains("BLOB") {
+                    DataType::Blob
+                } else {
+                    DataType::Text
+                }
+            }
             _ => {
                 return Err(ParseError::new(
                     self.current_pos(),
@@ -285,7 +302,6 @@ impl Parser {
             if self.eat(&TokenKind::Primary) {
                 self.expect(TokenKind::Key, "KEY")?;
                 primary_key = true;
-                not_null = true;
                 if self.eat(&TokenKind::Autoincrement) {
                     autoincrement = true;
                 }
@@ -333,6 +349,7 @@ impl Parser {
             autoincrement,
             unique,
             default_val,
+            non_rowid_pk,
         })
     }
 

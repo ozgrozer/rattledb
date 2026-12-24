@@ -57,6 +57,9 @@ fn push_col_def(buf: &mut Vec<u8>, col: &ColumnDef) {
     if col.unique {
         flags |= 8;
     }
+    if col.non_rowid_pk {
+        flags |= 32;
+    }
     if col.default_val.is_some() {
         flags |= 16;
     }
@@ -194,6 +197,7 @@ impl<'a> Cursor<'a> {
             autoincrement: (flags & 4) != 0,
             unique: (flags & 8) != 0,
             default_val,
+            non_rowid_pk: (flags & 32) != 0,
         })
     }
 

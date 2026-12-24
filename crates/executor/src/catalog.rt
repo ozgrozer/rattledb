@@ -117,7 +117,10 @@ impl TableSchema {
         let mut pk_col = None;
         let mut i = 0;
         while i < columns.len() {
-            if columns[i].primary_key {
+            if columns[i].primary_key
+                && columns[i].data_type == DataType::Integer
+                && !columns[i].non_rowid_pk
+            {
                 pk_col = Some(i);
                 break;
             }
@@ -364,19 +367,39 @@ impl Table {
     }
 
     pub fn write_value(&mut self, col: usize, slot: usize, val: &Value) {
+        let dt = self.schema.columns[col].data_type.clone();
         match val {
             Value::Null => self.store.set_null(col, slot, true),
             Value::Integer(v) => {
                 self.store.set_null(col, slot, false);
-                self.store.columns[col].set_int(slot, *v);
+                match dt {
+                    DataType::Real => self.store.columns[col].set_real(slot, *v as f64),
+                    DataType::Text => self.store.columns[col].set_text(slot, &format!("{}", v)),
+                    _ => self.store.columns[col].set_int(slot, *v),
+                }
             }
             Value::Real(v) => {
                 self.store.set_null(col, slot, false);
-                self.store.columns[col].set_real(slot, *v);
+                match dt {
+                    DataType::Integer => self.store.columns[col].set_int(slot, *v as i64),
+                    DataType::Text => self.store.columns[col].set_text(slot, &format!("{}", v)),
+                    _ => self.store.columns[col].set_real(slot, *v),
+                }
             }
             Value::Text(s) => {
                 self.store.set_null(col, slot, false);
-                self.store.columns[col].set_text(slot, s.as_str());
+                match dt {
+                    DataType::Integer => {
+                        let n = s.trim().parse::<i64>().unwrap_or(0);
+                        self.store.columns[col].set_int(slot, n);
+                    }
+                    DataType::Real => {
+                        let f = s.trim().parse::<f64>().unwrap_or(0.0);
+                        self.store.columns[col].set_real(slot, f);
+                    }
+                    DataType::Blob => self.store.columns[col].set_blob(slot, s.as_bytes()),
+                    DataType::Text => self.store.columns[col].set_text(slot, s.as_str()),
+                }
             }
             Value::Blob(b) => {
                 self.store.set_null(col, slot, false);
@@ -395,8 +418,29 @@ impl Table {
             DataType::Text => ColumnKind::Text,
             DataType::Blob => ColumnKind::Blob,
         };
+        let dflt = col_def.default_val.clone();
+        let new_col = self.schema.columns.len();
         self.schema.columns.push(col_def);
         self.store.add_column(kind);
+        if let Some(ref d) = dflt {
+            let v = match d {
+                sql_parser::DefaultExpr::Null => Value::Null,
+                sql_parser::DefaultExpr::Integer(n) => Value::Integer(*n),
+                sql_parser::DefaultExpr::Real(f) => Value::Real(*f),
+                sql_parser::DefaultExpr::Text(t) => Value::Text(t.clone()),
+                sql_parser::DefaultExpr::CurrentTimestamp => Value::Text("1970-01-01 00:00:00".to_string()),
+            };
+            if !matches!(v, Value::Null) {
+                let n = self.store.alive.len();
+                let mut slot = 0;
+                while slot < n {
+                    if self.store.alive[slot] != 0 {
+                        self.write_value(new_col, slot, &v);
+                    }
+                    slot += 1;
+                }
+            }
+        }
         Ok(())
     }
 }

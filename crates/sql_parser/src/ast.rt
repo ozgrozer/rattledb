@@ -26,6 +26,7 @@ pub struct ColumnDef {
     pub autoincrement: bool,
     pub unique: bool,
     pub default_val: Option<DefaultExpr>,
+    pub non_rowid_pk: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +98,7 @@ pub enum Expr {
     Like {
         expr: Box<Expr>,
         pattern: Box<Expr>,
+        escape: Option<Box<Expr>>,
         negated: bool,
     },
     IsNull {

@@ -101,6 +101,7 @@ fn mk_col(name: &str, data_type: DataType) -> ColumnDef {
         autoincrement: false,
         unique: false,
         default_val: None,
+        non_rowid_pk: false,
     }
 }
 
@@ -154,12 +155,40 @@ pub fn exec_sqlite_master(
                 vtable.write_value(1, islot, &Value::Text(idx.name.clone()));
                 vtable.write_value(2, islot, &Value::Text(table.schema.name.clone()));
                 vtable.write_value(3, islot, &Value::Integer((ti + 100 + ii) as i64));
-                vtable.write_value(4, islot, &Value::Text(idx_sql));
+                if idx.name.starts_with("sqlite_autoindex_") {
+                    vtable.write_value(4, islot, &Value::Null);
+                } else {
+                    vtable.write_value(4, islot, &Value::Text(idx_sql));
+                }
                 rowid += 1;
                 ii += 1;
             }
         }
         ti += 1;
+    }
+
+    let mut has_autoinc = false;
+    let mut ti2 = 0;
+    while ti2 < db.tables.len() {
+        if let Some(ref table) = db.tables[ti2] {
+            let mut ci2 = 0;
+            while ci2 < table.schema.columns.len() {
+                if table.schema.columns[ci2].autoincrement {
+                    has_autoinc = true;
+                    break;
+                }
+                ci2 += 1;
+            }
+        }
+        ti2 += 1;
+    }
+    if has_autoinc {
+        let sslot = vtable.store.alloc_slot(rowid)? as usize;
+        vtable.write_value(0, sslot, &Value::Text("table".to_string()));
+        vtable.write_value(1, sslot, &Value::Text("sqlite_sequence".to_string()));
+        vtable.write_value(2, sslot, &Value::Text("sqlite_sequence".to_string()));
+        vtable.write_value(3, sslot, &Value::Integer(1));
+        vtable.write_value(4, sslot, &Value::Text("CREATE TABLE sqlite_sequence(name,seq)".to_string()));
     }
 
     let vtables = vec![Some(vtable)];
@@ -168,6 +197,50 @@ pub fn exec_sqlite_master(
     let mut sel_clone = sel.clone();
     sel_clone.table = "__sqlite_master_view".to_string();
 
+    let plan = bind_statement(&vtables, &vnames, Statement::Select(sel_clone))?;
+    exec_select_plan(&vtables, &plan, params)
+}
+
+pub fn exec_sqlite_sequence(
+    db: &Database,
+    sel: &SelectStmt,
+    params: &[ParamVal],
+) -> Result<QueryResult, String> {
+    let schema = TableSchema::new(
+        sel.table.clone(),
+        vec![
+            mk_col("name", DataType::Text),
+            mk_col("seq", DataType::Integer),
+        ],
+    );
+    let mut vtable = Table::new(schema);
+    let mut rowid: i64 = 1;
+    let mut ti = 0;
+    while ti < db.tables.len() {
+        if let Some(ref table) = db.tables[ti] {
+            let mut has_ai = false;
+            let mut ci = 0;
+            while ci < table.schema.columns.len() {
+                if table.schema.columns[ci].autoincrement {
+                    has_ai = true;
+                    break;
+                }
+                ci += 1;
+            }
+            if has_ai && table.store.next_auto_pk > 1 {
+                let slot = vtable.store.alloc_slot(rowid)? as usize;
+                vtable.write_value(0, slot, &Value::Text(table.schema.name.clone()));
+                vtable.write_value(1, slot, &Value::Integer(table.store.next_auto_pk - 1));
+                rowid += 1;
+            }
+        }
+        ti += 1;
+    }
+    let vtables = vec![Some(vtable)];
+    let mut vnames: HashMap<String, usize> = HashMap::new();
+    vnames.insert("__sqlite_sequence_view".to_string(), 0);
+    let mut sel_clone = sel.clone();
+    sel_clone.table = "__sqlite_sequence_view".to_string();
     let plan = bind_statement(&vtables, &vnames, Statement::Select(sel_clone))?;
     exec_select_plan(&vtables, &plan, params)
 }
