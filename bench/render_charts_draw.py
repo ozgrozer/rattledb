@@ -300,14 +300,14 @@ def card2(spec):
         x0 = M + ci * (cw + gap)
         x1 = x0 + cw
         cv.card([x0, top, x1, bottom], 26)
-        # accent dot + mode title
-        cv.gradient_rrect([x0 + 30, top + 34, x0 + 42, top + 46], 6, *accents[ci])
-        cv.text((x0 + 54, top + 41), col["title"], 30, 800, C["ink"], anchor="lm", mono=True)
-        cv.text((x1 - 28, top + 42), col["desc"], 15.5, 500, C["muted"], anchor="rm")
-        cv.line(x0 + 28, top + 76, x1 - 28, top + 76, C["line"], 1)
+        # accent dot + mode title + subtitle stacked cleanly
+        cv.gradient_rrect([x0 + 30, top + 28, x0 + 42, top + 40], 6, *accents[ci])
+        cv.text((x0 + 54, top + 35), col["title"], 28, 800, C["ink"], anchor="lm", mono=True)
+        cv.text((x0 + 54, top + 62), col["desc"], 15, 500, C["muted"], anchor="lm")
+        cv.line(x0 + 28, top + 82, x1 - 28, top + 82, C["line"], 1)
         items = col["items"]
         geo_h = 64
-        iy = top + 76
+        iy = top + 82
         avail = bottom - geo_h - iy
         ih = avail / len(items)
         for k, it in enumerate(items):
@@ -401,23 +401,23 @@ def card3(spec):
                          ("SQLite " + SQV, C["ink"], 600)]:
         x += cv.text((x, 172), txt, 23, wt, col, anchor="ls")
     feats = spec["features"]
-    top = 206
-    gap = 20
+    top = 204
+    gap = 18
     fw = (W - 2 * M - gap) / 2
-    fh = 212
+    fh = 228
     for i, f in enumerate(feats[:4]):
         x0 = M + (i % 2) * (fw + gap)
         y0 = top + (i // 2) * (fh + gap)
         cv.card([x0, y0, x0 + fw, y0 + fh], 24)
-        icon_badge(cv, x0 + 32, y0 + 32, 60, i, f["n"])
-        tx = x0 + 116
-        maxw = fw - 116 - 32
-        cv.text((tx, y0 + 62), f["title"], 30, 800, C["ink"], anchor="lm")
-        for k, ln in enumerate(wrap(cv, f["desc"], 20.5, 500, maxw)):
-            rich_line(cv, tx, y0 + 106 + k * 29, ln, 20.5, 500, C["slate"])
+        icon_badge(cv, x0 + 30, y0 + 26, 56, i, f["n"])
+        tx = x0 + 108
+        maxw = fw - 108 - 28
+        cv.text((tx, y0 + 52), f["title"], 28, 800, C["ink"], anchor="lm")
+        for k, ln in enumerate(wrap(cv, f["desc"], 19, 500, maxw)):
+            rich_line(cv, tx, y0 + 90 + k * 25.5, ln, 19, 500, C["slate"])
         xx = tx
         for t in f["tags"]:
-            xx += tag(cv, xx, y0 + fh - 34, t, i) + 10
+            xx += tag(cv, xx, y0 + fh - 30, t, i) + 10
     wy0 = top + 2 * (fh + gap)
     wy1 = 828
     f = feats[4]
