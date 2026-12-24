@@ -1,0 +1,230 @@
+{
+  "description": "Footprint comparison of RattleDB (formally proved build) and SQLite 3.55.0: binary size, peak memory, on-disk size and cold startup.",
+  "generated_at_local": "Thu Dec 24 2026 20:01:02 GMT+0300 (Türkiye Standard Time)",
+  "cpu": "Intel(R) Xeon(R) Processor, 8 logical CPUs; every run pinned with taskset -c 7",
+  "compiler": "14.2.0",
+  "sqlite_version": "3.55.0",
+  "measurement": {
+    "peak_rss": "wait4(2) ru_maxrss of the child, via a tiny C fork+execvp wrapper (wait4run)",
+    "wait4run_parent_peak_rss_kb": 1588,
+    "idle_server_rss": "VmRSS from /proc/<pid>/status after the server answered SELECT 1, median of 3 starts",
+    "units": "1 MiB = 1,048,576 bytes"
+  },
+  "compile_commands": {
+    "wait4run": "gcc -O2 -o wait4run wait4run.c",
+    "sqlite3_cli_static": "gcc -static -O3 -march=native -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_MATH_FUNCTIONS -I/workspace/rattledb/bench/vendor/sqlite-amalgamation-3550000 -o sqlite3_cli_static bench/vendor/sqlite-amalgamation-3550000/shell.c bench/vendor/sqlite-amalgamation-3550000/sqlite3.c -lm -lpthread -ldl",
+    "sqlite3_cli_dynamic": "gcc -O3 -march=native -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_MATH_FUNCTIONS -I/workspace/rattledb/bench/vendor/sqlite-amalgamation-3550000 -o sqlite3_cli_dynamic bench/vendor/sqlite-amalgamation-3550000/shell.c bench/vendor/sqlite-amalgamation-3550000/sqlite3.c -lm -lpthread -ldl",
+    "sqlite_bench": "gcc -O3 -march=native -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_MATH_FUNCTIONS -I/workspace/rattledb/bench/vendor/sqlite-amalgamation-3550000 -o sqlite_bench bench/sqlite_bench.c bench/vendor/sqlite-amalgamation-3550000/sqlite3.c -lm -lpthread -ldl",
+    "sqlite_bench_mode": "gcc -O3 -march=native -DNDEBUG -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_MATH_FUNCTIONS -I/workspace/rattledb/bench/vendor/sqlite-amalgamation-3550000 -o sqlite_bench_mode sqlite_bench_mode.c bench/vendor/sqlite-amalgamation-3550000/sqlite3.c -lm -lpthread -ldl"
+  },
+  "binary_sizes": {
+    "rattledb_proved": {
+      "path": "bazel-bin/rattledb",
+      "link": "static-pie, formally proved build",
+      "unstripped_bytes": 1556704,
+      "stripped_bytes": 1449560,
+      "unstripped_mib": 1.48,
+      "stripped_mib": 1.38
+    },
+    "rattledb_fast": {
+      "path": "bazel-bin/rattledb_fast",
+      "link": "static-pie, -O3 whole-program build",
+      "unstripped_bytes": 1691632,
+      "stripped_bytes": 1633112,
+      "unstripped_mib": 1.61,
+      "stripped_mib": 1.56
+    },
+    "sqlite_cli_static": {
+      "link": "statically linked sqlite3 shell 3.55.0",
+      "unstripped_bytes": 3421016,
+      "stripped_bytes": 3191520,
+      "unstripped_mib": 3.26,
+      "stripped_mib": 3.04
+    },
+    "sqlite_cli_dynamic": {
+      "link": "dynamically linked sqlite3 shell 3.55.0",
+      "unstripped_bytes": 2047192,
+      "stripped_bytes": 1944656,
+      "unstripped_mib": 1.95,
+      "stripped_mib": 1.85
+    },
+    "sqlite_bench": {
+      "link": "SQLite benchmark driver (bench/sqlite_bench.c)",
+      "unstripped_bytes": 1619208,
+      "stripped_bytes": 1537488,
+      "unstripped_mib": 1.54,
+      "stripped_mib": 1.47
+    },
+    "static_cli_ratio_sqlite_over_rattledb": {
+      "unstripped": 2.2,
+      "stripped": 2.2
+    }
+  },
+  "peak_rss_100k_benchmark": {
+    "runs_per_mode": 5,
+    "statistic": "median",
+    "modes": {
+      "memory": {
+        "label": ":memory:",
+        "rattledb_kb": [
+          8048,
+          8052,
+          8048,
+          8052,
+          8052
+        ],
+        "sqlite_kb": [
+          14660,
+          14672,
+          14716,
+          14736,
+          14672
+        ],
+        "rattledb_median_kb": 8052,
+        "sqlite_median_kb": 14672,
+        "rattledb_median_mib": 7.86,
+        "sqlite_median_mib": 14.33,
+        "sqlite_over_rattledb": 1.82,
+        "smaller": "rattledb"
+      },
+      "wal_normal": {
+        "label": "WAL NORMAL",
+        "rattledb_kb": [
+          8176,
+          8176,
+          8180,
+          8172,
+          8176
+        ],
+        "sqlite_kb": [
+          6968,
+          7092,
+          6968,
+          7036,
+          7056
+        ],
+        "rattledb_median_kb": 8176,
+        "sqlite_median_kb": 7036,
+        "rattledb_median_mib": 7.98,
+        "sqlite_median_mib": 6.87,
+        "sqlite_over_rattledb": 0.86,
+        "smaller": "sqlite"
+      },
+      "wal_full": {
+        "label": "WAL FULL",
+        "rattledb_kb": [
+          7932,
+          7932,
+          7936,
+          7936,
+          7932
+        ],
+        "sqlite_kb": [
+          7012,
+          6964,
+          7036,
+          7060,
+          7064
+        ],
+        "rattledb_median_kb": 7932,
+        "sqlite_median_kb": 7036,
+        "rattledb_median_mib": 7.75,
+        "sqlite_median_mib": 6.87,
+        "sqlite_over_rattledb": 0.89,
+        "smaller": "sqlite"
+      }
+    }
+  },
+  "startup_rss_select_1": {
+    "rattledb_proved": {
+      "kb": [
+        1796,
+        1780,
+        1752,
+        1752,
+        1780
+      ],
+      "median_kb": 1780,
+      "median_mib": 1.74
+    },
+    "sqlite_cli_static": {
+      "kb": [
+        2960,
+        2960,
+        2960,
+        2960,
+        2960
+      ],
+      "median_kb": 2960,
+      "median_mib": 2.89
+    },
+    "sqlite_cli_dynamic": {
+      "kb": [
+        3892,
+        3932,
+        3908,
+        3944,
+        4028
+      ],
+      "median_kb": 3932,
+      "median_mib": 3.84
+    }
+  },
+  "idle_http_server_rss": {
+    "memory": {
+      "vmrss_kb": [
+        1292,
+        1296,
+        1296
+      ],
+      "median_kb": 1296,
+      "median_mib": 1.27
+    },
+    "file": {
+      "vmrss_kb": [
+        1360,
+        1364,
+        1360
+      ],
+      "median_kb": 1360,
+      "median_mib": 1.33
+    }
+  },
+  "on_disk_100k_users": {
+    "description": "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL); 100,000 rows inserted in one transaction through each engine's CLI, WAL NORMAL, then PRAGMA wal_checkpoint(TRUNCATE).",
+    "rows": 100000,
+    "rattledb": {
+      "count_output": "(1 row(s) affected) | COUNT(*) | 100000",
+      "db_bytes": 2130242,
+      "wal_bytes": 0,
+      "total_bytes": 2130242,
+      "total_mib": 2.03,
+      "bytes_per_row": 21.3
+    },
+    "sqlite": {
+      "count_output": "wal | 100000 | 0|0|0",
+      "db_bytes": 4820992,
+      "wal_bytes": 0,
+      "total_bytes": 4820992,
+      "total_mib": 4.6,
+      "bytes_per_row": 48.21
+    },
+    "sqlite_over_rattledb": 2.26
+  },
+  "cold_startup": {
+    "method": "wall-clock time of a one-shot 'SELECT 1' process (fork to exit), pinned to CPU 7, 5 warmups then median of 31 runs",
+    "rattledb_proved": {
+      "median_ms": 0.829,
+      "min_ms": 0.744,
+      "max_ms": 0.97,
+      "runs": 31
+    },
+    "sqlite_cli_static": {
+      "median_ms": 1.103,
+      "min_ms": 1.006,
+      "max_ms": 1.365,
+      "runs": 31
+    },
+    "sqlite_over_rattledb": 1.33
+  }
+}

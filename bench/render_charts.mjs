@@ -5,11 +5,13 @@
 //   node bench/render_charts.mjs --rattledb bench/rattledb.json
 //   node bench/render_charts.mjs --sqlite bench/sqlite-baseline.json --rattledb bench/rattledb.json --out bench/charts
 //
-// Renders three 1600x900 PNGs (drawn at 2x and downsampled for crisp text, via
+// Renders four 1600x900 PNGs (drawn at 2x and downsampled for crisp text, via
 // Pillow in bench/render_charts_draw.py; deterministic, no browser needed):
 //   x-card-1-overview.png  core SQL throughput (WAL NORMAL)
 //   x-card-2-modes.png     :memory: vs WAL NORMAL vs WAL FULL
 //   x-card-3-stack.png     inside RattleDB (static, real facts)
+//   x-card-4-footprint.png binary size, peak memory, on-disk size and cold startup
+//                          (from bench/footprint.json, written by bench/measure_footprint.mjs)
 //
 // Accepts both benchmark JSON layouts:
 //   sqlite_bench.c : modes.<mode>.results[].{benchmark, ops_per_sec}
@@ -32,6 +34,7 @@ const USAGE = [
   "  --rattledb <file.json>  Real RattleDB benchmark JSON. Renders measured numbers, no badge.",
   "  --placeholder           Use example RattleDB numbers derived from the SQLite baseline",
   "                          and mark cards 1 and 2 as PLACEHOLDER DATA · PREVIEW.",
+  "  --footprint <file.json> Footprint JSON for card 4 (default bench/footprint.json). Card 4 is\n                          rendered only when this file exists.",
   "  --out <dir>             Output directory (default bench/charts).",
   "  -h, --help              Show this help.",
   "",
@@ -41,7 +44,7 @@ const USAGE = [
 
 function fail(msg, code = 2) { console.error("error: " + msg); process.exit(code); }
 
-const o = { sqlite: path.join(BENCH_DIR, "sqlite-baseline.json"), out: path.join(BENCH_DIR, "charts") };
+const o = { sqlite: path.join(BENCH_DIR, "sqlite-baseline.json"), footprint: path.join(BENCH_DIR, "footprint.json"), out: path.join(BENCH_DIR, "charts") };
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -50,6 +53,7 @@ for (let i = 0; i < argv.length; i++) {
     case "--sqlite": o.sqlite = next(); break;
     case "--rattledb": o.rattledb = next(); break;
     case "--placeholder": o.placeholder = true; break;
+    case "--footprint": o.footprint = path.resolve(next()); o.footprintExplicit = true; break;
     case "--out": o.out = next(); break;
     case "-h": case "--help": console.log(USAGE); process.exit(0);
     default: fail("unknown argument: " + a + "\n\n" + USAGE);
@@ -186,7 +190,21 @@ const card3 = {
 if (missing.length) console.error("warning: missing results (shown as n/a):\n  " + missing.join("\n  "));
 
 mkdirSync(o.out, { recursive: true });
-const spec = { out: path.resolve(o.out), placeholder: PLACEHOLDER, sqlite_version: SQLITE_VERSION, summary, cards: { card1, card2, card3 } };
+let card4 = null;
+if (existsSync(o.footprint)) {
+  let fp;
+  try { fp = JSON.parse(readFileSync(o.footprint, "utf8")); } catch (e) { fail("cannot parse " + o.footprint + ": " + e.message); }
+  for (const k of ["binary_sizes", "peak_rss_100k_benchmark", "on_disk_100k_users", "cold_startup"]) {
+    if (!fp[k]) fail(o.footprint + ": missing '" + k + "' (was it written by bench/measure_footprint.mjs?)");
+  }
+  card4 = fp;
+} else if (o.footprintExplicit) {
+  fail("footprint JSON not found: " + o.footprint);
+} else {
+  console.error("note: " + path.relative(process.cwd(), o.footprint) + " not found (run: node bench/measure_footprint.mjs); skipping card 4");
+}
+
+const spec = { out: path.resolve(o.out), placeholder: PLACEHOLDER, sqlite_version: SQLITE_VERSION, summary, cards: { card1, card2, card3, card4 } };
 const py = spawnSync(process.env.PYTHON ?? "python3", [path.join(BENCH_DIR, "render_charts_draw.py")], {
   input: JSON.stringify(spec), encoding: "utf8", timeout: 120000,
 });

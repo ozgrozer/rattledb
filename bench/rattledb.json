@@ -1,7 +1,7 @@
 {
   "engine": "rattledb",
   "version": "0.1.0",
-  "build": "bazel build //:rattledb_fast (-O3, whole-program); also verified with bazel build //:rattledb",
+  "build": "bazel build //:rattledb (formally proved build)",
   "cpu": "Intel(R) Xeon(R) Processor @ 2.40GHz, 8 vCPUs (container)",
   "storage": "on-disk files under /workspace/rattledb/bench/data (ext4 on /dev/vdb); page cache warm",
   "schema": "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, score INTEGER NOT NULL)",
@@ -23,11 +23,11 @@
           "ops_per_repetition": 1000,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.001436802,
-          "best_seconds": 0.001374526,
-          "worst_seconds": 0.03284784,
-          "ops_per_sec": 695990.12,
-          "us_per_op": 1.4368
+          "median_seconds": 0.002678297,
+          "best_seconds": 0.002627993,
+          "worst_seconds": 0.005406638,
+          "ops_per_sec": 373371.59,
+          "us_per_op": 2.6783
         },
         {
           "benchmark": "insert_single_autocommit",
@@ -35,11 +35,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.01940172,
-          "best_seconds": 0.018397906,
-          "worst_seconds": 0.051049976,
-          "ops_per_sec": 5154182.21,
-          "us_per_op": 0.194
+          "median_seconds": 0.033527444,
+          "best_seconds": 0.033259891,
+          "worst_seconds": 0.034811277,
+          "ops_per_sec": 2982631.18,
+          "us_per_op": 0.3353
         },
         {
           "benchmark": "insert_bulk_txn_100k",
@@ -47,11 +47,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.022390674,
-          "best_seconds": 0.020792301,
-          "worst_seconds": 0.028704677,
-          "ops_per_sec": 4466145.15,
-          "us_per_op": 0.2239
+          "median_seconds": 0.034064566,
+          "best_seconds": 0.033832976,
+          "worst_seconds": 0.035907646,
+          "ops_per_sec": 2935601.76,
+          "us_per_op": 0.3406
         },
         {
           "benchmark": "select_point_pk",
@@ -59,11 +59,12 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.014923252,
-          "best_seconds": 0.014423295,
-          "worst_seconds": 0.016527656,
-          "ops_per_sec": 6700952.31,
-          "us_per_op": 0.1492
+          "median_seconds": 0.013265736,
+          "best_seconds": 0.013175083,
+          "worst_seconds": 0.015887368,
+          "ops_per_sec": 7538217.25,
+          "us_per_op": 0.1327,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_range_100",
@@ -71,11 +72,12 @@
           "ops_per_repetition": 10000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.003540195,
-          "best_seconds": 0.003451474,
-          "worst_seconds": 0.005087732,
-          "ops_per_sec": 2824703.16,
-          "us_per_op": 0.354
+          "median_seconds": 0.00422838,
+          "best_seconds": 0.004211257,
+          "worst_seconds": 0.005126539,
+          "ops_per_sec": 2364971.93,
+          "us_per_op": 0.4228,
+          "rows_per_repetition": 1000000
         },
         {
           "benchmark": "select_filter_scan",
@@ -83,11 +85,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.000140671,
-          "best_seconds": 0.000140229,
-          "worst_seconds": 0.000256966,
-          "ops_per_sec": 7108.79,
-          "us_per_op": 140.671
+          "median_seconds": 0.000275178,
+          "best_seconds": 0.00026841,
+          "worst_seconds": 0.000362851,
+          "ops_per_sec": 3634.01,
+          "us_per_op": 275.178,
+          "rows_per_repetition": 9999
         },
         {
           "benchmark": "select_full_scan",
@@ -95,11 +98,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.000062601,
-          "best_seconds": 0.000062546,
-          "worst_seconds": 0.000072251,
-          "ops_per_sec": 15974.19,
-          "us_per_op": 62.601
+          "median_seconds": 0.000125041,
+          "best_seconds": 0.000125022,
+          "worst_seconds": 0.00013927,
+          "ops_per_sec": 7997.38,
+          "us_per_op": 125.041,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_order_limit10",
@@ -107,11 +111,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.000111701,
-          "best_seconds": 0.000111435,
-          "worst_seconds": 0.000143797,
-          "ops_per_sec": 8952.47,
-          "us_per_op": 111.701
+          "median_seconds": 0.000189928,
+          "best_seconds": 0.000189749,
+          "worst_seconds": 0.000201697,
+          "ops_per_sec": 5265.15,
+          "us_per_op": 189.928,
+          "rows_per_repetition": 10
         },
         {
           "benchmark": "select_aggregate",
@@ -119,11 +124,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.000203294,
-          "best_seconds": 0.000195441,
-          "worst_seconds": 0.00026835,
-          "ops_per_sec": 4918.98,
-          "us_per_op": 203.294
+          "median_seconds": 0.000273561,
+          "best_seconds": 0.000242283,
+          "worst_seconds": 0.0003361,
+          "ops_per_sec": 3655.49,
+          "us_per_op": 273.561,
+          "rows_per_repetition": 1
         },
         {
           "benchmark": "update_single_pk_autocommit",
@@ -131,11 +137,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.015077298,
-          "best_seconds": 0.014873376,
-          "worst_seconds": 0.016560875,
-          "ops_per_sec": 6632488.13,
-          "us_per_op": 0.1508
+          "median_seconds": 0.014102809,
+          "best_seconds": 0.01401048,
+          "worst_seconds": 0.016880767,
+          "ops_per_sec": 7090785.96,
+          "us_per_op": 0.141
         },
         {
           "benchmark": "update_single_pk_batched",
@@ -143,11 +149,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.016910085,
-          "best_seconds": 0.016509595,
-          "worst_seconds": 0.02161922,
-          "ops_per_sec": 5913630.83,
-          "us_per_op": 0.1691
+          "median_seconds": 0.015146566,
+          "best_seconds": 0.01500819,
+          "worst_seconds": 0.015333939,
+          "ops_per_sec": 6602156.55,
+          "us_per_op": 0.1515
         },
         {
           "benchmark": "update_bulk_where",
@@ -155,11 +161,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.000249705,
-          "best_seconds": 0.00022769,
-          "worst_seconds": 0.000280352,
-          "ops_per_sec": 4004.73,
-          "us_per_op": 249.705
+          "median_seconds": 0.000376913,
+          "best_seconds": 0.000262923,
+          "worst_seconds": 0.000426457,
+          "ops_per_sec": 2653.13,
+          "us_per_op": 376.913,
+          "rows_per_repetition": 50000
         },
         {
           "benchmark": "delete_single_pk_batched",
@@ -167,11 +174,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.050832946,
-          "best_seconds": 0.048010726,
-          "worst_seconds": 0.129132312,
-          "ops_per_sec": 1967228.1,
-          "us_per_op": 0.5083
+          "median_seconds": 0.018140786,
+          "best_seconds": 0.018078208,
+          "worst_seconds": 0.019134077,
+          "ops_per_sec": 5512440.31,
+          "us_per_op": 0.1814
         },
         {
           "benchmark": "delete_bulk_where",
@@ -179,11 +186,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.001058391,
-          "best_seconds": 0.000957575,
-          "worst_seconds": 0.00118456,
-          "ops_per_sec": 944.83,
-          "us_per_op": 1058.391
+          "median_seconds": 0.001175983,
+          "best_seconds": 0.001118269,
+          "worst_seconds": 0.001200087,
+          "ops_per_sec": 850.35,
+          "us_per_op": 1175.983,
+          "rows_per_repetition": 50000
         }
       ]
     },
@@ -196,11 +204,11 @@
           "ops_per_repetition": 1000,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.001954786,
-          "best_seconds": 0.001866548,
-          "worst_seconds": 0.003043914,
-          "ops_per_sec": 511564.95,
-          "us_per_op": 1.9548
+          "median_seconds": 0.003504232,
+          "best_seconds": 0.003466937,
+          "worst_seconds": 0.00392701,
+          "ops_per_sec": 285369.23,
+          "us_per_op": 3.5042
         },
         {
           "benchmark": "insert_single_autocommit",
@@ -208,11 +216,11 @@
           "ops_per_repetition": 20000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.016134469,
-          "best_seconds": 0.015646133,
-          "worst_seconds": 0.018648714,
-          "ops_per_sec": 1239582.16,
-          "us_per_op": 0.8067
+          "median_seconds": 0.023028772,
+          "best_seconds": 0.022674813,
+          "worst_seconds": 0.024028671,
+          "ops_per_sec": 868478.79,
+          "us_per_op": 1.1514
         },
         {
           "benchmark": "insert_bulk_txn_100k",
@@ -220,11 +228,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.041533472,
-          "best_seconds": 0.038504378,
-          "worst_seconds": 0.089635319,
-          "ops_per_sec": 2407696.62,
-          "us_per_op": 0.4153
+          "median_seconds": 0.069732594,
+          "best_seconds": 0.068807408,
+          "worst_seconds": 0.090405613,
+          "ops_per_sec": 1434049.62,
+          "us_per_op": 0.6973
         },
         {
           "benchmark": "select_point_pk",
@@ -232,11 +240,12 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.014655269,
-          "best_seconds": 0.014493729,
-          "worst_seconds": 0.016161538,
-          "ops_per_sec": 6823484.44,
-          "us_per_op": 0.1466
+          "median_seconds": 0.013261865,
+          "best_seconds": 0.013190027,
+          "worst_seconds": 0.014273517,
+          "ops_per_sec": 7540417.58,
+          "us_per_op": 0.1326,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_range_100",
@@ -244,11 +253,12 @@
           "ops_per_repetition": 10000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.003569295,
-          "best_seconds": 0.003489176,
-          "worst_seconds": 0.004282351,
-          "ops_per_sec": 2801673.72,
-          "us_per_op": 0.3569
+          "median_seconds": 0.004249463,
+          "best_seconds": 0.004221957,
+          "worst_seconds": 0.004282734,
+          "ops_per_sec": 2353238.52,
+          "us_per_op": 0.4249,
+          "rows_per_repetition": 1000000
         },
         {
           "benchmark": "select_filter_scan",
@@ -256,11 +266,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.00014124,
-          "best_seconds": 0.000140373,
-          "worst_seconds": 0.000241638,
-          "ops_per_sec": 7080.15,
-          "us_per_op": 141.24
+          "median_seconds": 0.000275074,
+          "best_seconds": 0.000268967,
+          "worst_seconds": 0.000335397,
+          "ops_per_sec": 3635.39,
+          "us_per_op": 275.074,
+          "rows_per_repetition": 9999
         },
         {
           "benchmark": "select_full_scan",
@@ -268,11 +279,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.000062555,
-          "best_seconds": 0.000062544,
-          "worst_seconds": 0.000064027,
-          "ops_per_sec": 15985.93,
-          "us_per_op": 62.555
+          "median_seconds": 0.000125061,
+          "best_seconds": 0.000125024,
+          "worst_seconds": 0.000157239,
+          "ops_per_sec": 7996.1,
+          "us_per_op": 125.061,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_order_limit10",
@@ -280,11 +292,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.000112367,
-          "best_seconds": 0.000111529,
-          "worst_seconds": 0.000149205,
-          "ops_per_sec": 8899.41,
-          "us_per_op": 112.367
+          "median_seconds": 0.000189893,
+          "best_seconds": 0.000189795,
+          "worst_seconds": 0.000208907,
+          "ops_per_sec": 5266.12,
+          "us_per_op": 189.893,
+          "rows_per_repetition": 10
         },
         {
           "benchmark": "select_aggregate",
@@ -292,11 +305,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.000204877,
-          "best_seconds": 0.000196347,
-          "worst_seconds": 0.00026392,
-          "ops_per_sec": 4880.98,
-          "us_per_op": 204.877
+          "median_seconds": 0.000273611,
+          "best_seconds": 0.000242281,
+          "worst_seconds": 0.000336038,
+          "ops_per_sec": 3654.82,
+          "us_per_op": 273.611,
+          "rows_per_repetition": 1
         },
         {
           "benchmark": "update_single_pk_autocommit",
@@ -304,11 +318,11 @@
           "ops_per_repetition": 20000,
           "repetitions_per_run": 7,
           "samples": 21,
-          "median_seconds": 0.013434393,
-          "best_seconds": 0.012909668,
-          "worst_seconds": 0.01448512,
-          "ops_per_sec": 1488716.31,
-          "us_per_op": 0.6717
+          "median_seconds": 0.014079686,
+          "best_seconds": 0.013966313,
+          "worst_seconds": 0.015813525,
+          "ops_per_sec": 1420486.22,
+          "us_per_op": 0.704
         },
         {
           "benchmark": "update_single_pk_batched",
@@ -316,11 +330,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.030149633,
-          "best_seconds": 0.027467315,
-          "worst_seconds": 0.062060095,
-          "ops_per_sec": 3316789.96,
-          "us_per_op": 0.3015
+          "median_seconds": 0.031177263,
+          "best_seconds": 0.030870813,
+          "worst_seconds": 0.050752414,
+          "ops_per_sec": 3207465.65,
+          "us_per_op": 0.3118
         },
         {
           "benchmark": "update_bulk_where",
@@ -328,11 +342,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.00170927,
-          "best_seconds": 0.001584688,
-          "worst_seconds": 0.002504688,
-          "ops_per_sec": 585.05,
-          "us_per_op": 1709.27
+          "median_seconds": 0.003177876,
+          "best_seconds": 0.003115912,
+          "worst_seconds": 0.00331803,
+          "ops_per_sec": 314.68,
+          "us_per_op": 3177.876,
+          "rows_per_repetition": 50000
         },
         {
           "benchmark": "delete_single_pk_batched",
@@ -340,11 +355,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.074970455,
-          "best_seconds": 0.06716295,
-          "worst_seconds": 0.177774318,
-          "ops_per_sec": 1333858.78,
-          "us_per_op": 0.7497
+          "median_seconds": 0.029568249,
+          "best_seconds": 0.029115373,
+          "worst_seconds": 0.034289656,
+          "ops_per_sec": 3382006.15,
+          "us_per_op": 0.2957
         },
         {
           "benchmark": "delete_bulk_where",
@@ -352,11 +367,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.004285526,
-          "best_seconds": 0.004056365,
-          "worst_seconds": 0.007510184,
-          "ops_per_sec": 233.34,
-          "us_per_op": 4285.526
+          "median_seconds": 0.006333554,
+          "best_seconds": 0.006317706,
+          "worst_seconds": 0.006442753,
+          "ops_per_sec": 157.89,
+          "us_per_op": 6333.554,
+          "rows_per_repetition": 50000
         }
       ]
     },
@@ -369,11 +385,11 @@
           "ops_per_repetition": 1000,
           "repetitions_per_run": 21,
           "samples": 63,
-          "median_seconds": 0.020920201,
-          "best_seconds": 0.018457793,
-          "worst_seconds": 0.051065779,
-          "ops_per_sec": 47800.69,
-          "us_per_op": 20.9202
+          "median_seconds": 0.020209167,
+          "best_seconds": 0.019342211,
+          "worst_seconds": 0.024864671,
+          "ops_per_sec": 49482.49,
+          "us_per_op": 20.2092
         },
         {
           "benchmark": "insert_single_autocommit",
@@ -381,11 +397,11 @@
           "ops_per_repetition": 5000,
           "repetitions_per_run": 9,
           "samples": 27,
-          "median_seconds": 0.090314805,
-          "best_seconds": 0.084396786,
-          "worst_seconds": 0.135881769,
-          "ops_per_sec": 55361.91,
-          "us_per_op": 18.063
+          "median_seconds": 0.087191375,
+          "best_seconds": 0.085032445,
+          "worst_seconds": 0.096885445,
+          "ops_per_sec": 57345.12,
+          "us_per_op": 17.4383
         },
         {
           "benchmark": "insert_bulk_txn_100k",
@@ -393,11 +409,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.04981863,
-          "best_seconds": 0.047176741,
-          "worst_seconds": 0.080770698,
-          "ops_per_sec": 2007281.21,
-          "us_per_op": 0.4982
+          "median_seconds": 0.078304293,
+          "best_seconds": 0.075239028,
+          "worst_seconds": 0.098614638,
+          "ops_per_sec": 1277069.19,
+          "us_per_op": 0.783
         },
         {
           "benchmark": "select_point_pk",
@@ -405,11 +421,12 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.015701254,
-          "best_seconds": 0.014540843,
-          "worst_seconds": 0.020147167,
-          "ops_per_sec": 6368918.05,
-          "us_per_op": 0.157
+          "median_seconds": 0.013214564,
+          "best_seconds": 0.013176821,
+          "worst_seconds": 0.013646185,
+          "ops_per_sec": 7567408.2,
+          "us_per_op": 0.1321,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_range_100",
@@ -417,11 +434,12 @@
           "ops_per_repetition": 10000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.003620084,
-          "best_seconds": 0.003529652,
-          "worst_seconds": 0.004311137,
-          "ops_per_sec": 2762366.84,
-          "us_per_op": 0.362
+          "median_seconds": 0.004245917,
+          "best_seconds": 0.004183926,
+          "worst_seconds": 0.004810261,
+          "ops_per_sec": 2355203.83,
+          "us_per_op": 0.4246,
+          "rows_per_repetition": 1000000
         },
         {
           "benchmark": "select_filter_scan",
@@ -429,11 +447,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.00014185,
-          "best_seconds": 0.00014051,
-          "worst_seconds": 0.00025499,
-          "ops_per_sec": 7049.7,
-          "us_per_op": 141.85
+          "median_seconds": 0.000274653,
+          "best_seconds": 0.000268635,
+          "worst_seconds": 0.000429628,
+          "ops_per_sec": 3640.96,
+          "us_per_op": 274.653,
+          "rows_per_repetition": 9999
         },
         {
           "benchmark": "select_full_scan",
@@ -441,11 +460,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.00006256,
-          "best_seconds": 0.000062546,
-          "worst_seconds": 0.000064248,
-          "ops_per_sec": 15984.65,
-          "us_per_op": 62.56
+          "median_seconds": 0.000125051,
+          "best_seconds": 0.000125022,
+          "worst_seconds": 0.000226595,
+          "ops_per_sec": 7996.74,
+          "us_per_op": 125.051,
+          "rows_per_repetition": 100000
         },
         {
           "benchmark": "select_order_limit10",
@@ -453,11 +473,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.000111867,
-          "best_seconds": 0.000111621,
-          "worst_seconds": 0.00013073,
-          "ops_per_sec": 8939.19,
-          "us_per_op": 111.867
+          "median_seconds": 0.000189984,
+          "best_seconds": 0.000189798,
+          "worst_seconds": 0.000220224,
+          "ops_per_sec": 5263.6,
+          "us_per_op": 189.984,
+          "rows_per_repetition": 10
         },
         {
           "benchmark": "select_aggregate",
@@ -465,11 +486,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 11,
           "samples": 33,
-          "median_seconds": 0.000208989,
-          "best_seconds": 0.000198464,
-          "worst_seconds": 0.000255286,
-          "ops_per_sec": 4784.94,
-          "us_per_op": 208.989
+          "median_seconds": 0.000273612,
+          "best_seconds": 0.000242274,
+          "worst_seconds": 0.000309528,
+          "ops_per_sec": 3654.81,
+          "us_per_op": 273.612,
+          "rows_per_repetition": 1
         },
         {
           "benchmark": "update_single_pk_autocommit",
@@ -477,11 +499,11 @@
           "ops_per_repetition": 5000,
           "repetitions_per_run": 9,
           "samples": 27,
-          "median_seconds": 0.091818959,
-          "best_seconds": 0.085336946,
-          "worst_seconds": 0.141674947,
-          "ops_per_sec": 54454.98,
-          "us_per_op": 18.3638
+          "median_seconds": 0.082988349,
+          "best_seconds": 0.080660735,
+          "worst_seconds": 0.090965507,
+          "ops_per_sec": 60249.42,
+          "us_per_op": 16.5977
         },
         {
           "benchmark": "update_single_pk_batched",
@@ -489,11 +511,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.035376412,
-          "best_seconds": 0.032708951,
-          "worst_seconds": 0.044296911,
-          "ops_per_sec": 2826742.29,
-          "us_per_op": 0.3538
+          "median_seconds": 0.034934314,
+          "best_seconds": 0.034687059,
+          "worst_seconds": 0.037931807,
+          "ops_per_sec": 2862515.06,
+          "us_per_op": 0.3493
         },
         {
           "benchmark": "update_bulk_where",
@@ -501,11 +523,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.002492017,
-          "best_seconds": 0.00241224,
-          "worst_seconds": 0.002757875,
-          "ops_per_sec": 401.28,
-          "us_per_op": 2492.017
+          "median_seconds": 0.004025961,
+          "best_seconds": 0.00373263,
+          "worst_seconds": 0.004193799,
+          "ops_per_sec": 248.39,
+          "us_per_op": 4025.961,
+          "rows_per_repetition": 50000
         },
         {
           "benchmark": "delete_single_pk_batched",
@@ -513,11 +536,11 @@
           "ops_per_repetition": 100000,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.080581133,
-          "best_seconds": 0.06711829,
-          "worst_seconds": 0.106871431,
-          "ops_per_sec": 1240985.28,
-          "us_per_op": 0.8058
+          "median_seconds": 0.032275045,
+          "best_seconds": 0.031586862,
+          "worst_seconds": 0.04395457,
+          "ops_per_sec": 3098369.03,
+          "us_per_op": 0.3228
         },
         {
           "benchmark": "delete_bulk_where",
@@ -525,11 +548,12 @@
           "ops_per_repetition": 1,
           "repetitions_per_run": 5,
           "samples": 15,
-          "median_seconds": 0.006643518,
-          "best_seconds": 0.006134344,
-          "worst_seconds": 0.013102193,
-          "ops_per_sec": 150.52,
-          "us_per_op": 6643.518
+          "median_seconds": 0.008135689,
+          "best_seconds": 0.007722678,
+          "worst_seconds": 0.01201732,
+          "ops_per_sec": 122.92,
+          "us_per_op": 8135.689,
+          "rows_per_repetition": 50000
         }
       ]
     }

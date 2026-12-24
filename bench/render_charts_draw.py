@@ -1,4 +1,4 @@
-# Rasterizer for bench/render_charts.mjs (called by it; not meant to be run directly): draws the three 1600x900
+# Rasterizer for bench/render_charts.mjs (called by it; not meant to be run directly): draws the 1600x900
 # light-theme cards with Pillow.
 # Reads a JSON spec on stdin: {"out": dir, "placeholder": bool, "sqlite_version": str, "cards": {...}}
 import json, sys, os
@@ -494,8 +494,170 @@ def card3(spec):
             x += 64
     return cv.save("x-card-3-stack.png")
 
+
+# ------------------------------------------------------------ card 4
+
+def fp_mb_bytes(b):
+    return f"{b / (1024 * 1024):.2f} MB"
+
+def fp_mb_kb(kb):
+    return f"{kb / 1024:.1f} MB"
+
+def outcome_pill(cv, right, cy, a, b, kind, size=16):
+    """Pill comparing RattleDB value a with SQLite value b (lower is better).
+    Amber when RattleDB is lower, neutral gray when SQLite is lower. Returns width."""
+    if not a or not b:
+        txt, fill, fg, border = "n/a", "#F1F5F9", "#475569", "#E2E8F0"
+    else:
+        rt_better = a <= b
+        ratio = b / a if rt_better else a / b
+        txt = f"{'RattleDB' if rt_better else 'SQLite'} {ratio:.2f}× {kind}"
+        if rt_better:
+            fill, fg, border = C["rt_tint"], C["rt_text"], C["rt_edge"]
+        else:
+            fill, fg, border = "#F4F4F5", "#52525B", "#E4E4E7"
+    w = cv.width(txt, size, 700) + size * 1.4
+    h = size * 1.85
+    x0 = right - w
+    cv.rrect([x0, cy - h / 2, right, cy + h / 2], h / 2, fill=hexrgb(fill) + (255,), outline=hexrgb(border) + (255,), width=1.25)
+    cv.text(((x0 + right) / 2, cy + size * 0.04), txt, size, 700, fg, anchor="mm")
+    return w
+
+def fp_bars(cv, x, y, w, rt, sq, fmt, bh=18, gap=7):
+    """RattleDB bar above SQLite bar, scaled to the larger value; values right-aligned at x + w."""
+    mx = max(rt or 0, sq or 0) or 1
+    vw = max(cv.width(fmt(v), 18, 700, mono=True) for v in (rt or 0, sq or 0)) if fmt else 80
+    tw = w - vw - 14
+    for j, (v, c1, c2, vc, wt) in enumerate([
+        (rt, C["rt_a"], C["rt_b"], C["rt_val"], 700),
+        (sq, C["sq_a"], C["sq_b"], C["sq_val"], 600)]):
+        by = y + j * (bh + gap)
+        hbar(cv, x, by, tw, (v / mx) if v else 0, bh, c1, c2)
+        cv.text((x + w, by + bh / 2 + 1), fmt(v) if v else "n/a", 18, wt, vc, anchor="rm", mono=True)
+    return 2 * bh + gap
+
+def fp_heading(cv, x, y, title, sub):
+    cv.text((x, y), title, 25, 800, C["ink"], anchor="lm")
+    cv.text((x, y + 28), sub, 15.5, 500, C["muted"], anchor="lm")
+
+def card4(fp):
+    cv = Canvas()
+    ov = (SUM.get("overall") or {}).get("geo")
+    header(cv,
+        [("RattleDB", C["rt_deep"], 800), ("  vs  ", C["faint"], 500), ("SQLite " + SQV, C["sq_val"], 800)],
+        [("Footprint", C["slate"], 500), ("   ·   ", C["faint"], 500),
+         ("binary size, memory & on-disk size", C["ink"], 600), ("   ·   x86-64 Linux   ·   Lower is better", C["slate"], 500)],
+        hero_spec=(ov, overall_caption()))
+
+    top, bottom = 206, 832
+    gap = 22
+    cw = (W - 2 * M - 2 * gap) / 3
+    cols = [(M + i * (cw + gap), M + i * (cw + gap) + cw) for i in range(3)]
+    pad = 26
+    bs = fp["binary_sizes"]
+
+    # ---------------- left: binary size
+    x0, x1 = cols[0]
+    cv.card([x0, top, x1, bottom], 24)
+    L, R = x0 + pad, x1 - pad
+    fp_heading(cv, L, top + 38, "Binary Size", "CLI executable, statically linked")
+    rt = bs["rattledb_proved"]["unstripped_bytes"]
+    sq = bs["sqlite_cli_static"]["unstripped_bytes"]
+    y = top + 104
+    cv.text((L, y), "Static CLI binary", 19, 700, C["ink"], anchor="lm")
+    outcome_pill(cv, R, y, rt, sq, "smaller", 15.5)
+    cv.text((L, y + 25), "proved RattleDB vs sqlite3 shell", 14.5, 500, C["muted"], anchor="lm")
+    fp_bars(cv, L, y + 48, R - L, rt, sq, fp_mb_bytes, bh=22, gap=8)
+
+    cv.line(L, top + 262, R, top + 262, C["line"], 1)
+    cv.text((L, top + 292), "Other builds (reference)", 17, 700, C["slate"], anchor="lm")
+    refs = [
+        ("RattleDB fast build (-O3)", bs["rattledb_fast"]["unstripped_bytes"], True),
+        ("SQLite " + SQV + " dynamic shell", bs["sqlite_cli_dynamic"]["unstripped_bytes"], False),
+        ("SQLite benchmark driver", bs["sqlite_bench"]["unstripped_bytes"], False),
+    ]
+    yy = top + 328
+    for label, v, is_rt in refs:
+        cv.circle(L + 5, yy, 5, C["rt_b"] if is_rt else C["sq_b"])
+        cv.text((L + 18, yy), label, 16, 600 if is_rt else 500, C["ink"] if is_rt else C["slate"], anchor="lm")
+        cv.text((R, yy), fp_mb_bytes(v), 16, 600, C["rt_val"] if is_rt else C["sq_val"], anchor="rm", mono=True)
+        yy += 34
+    cv.line(L, top + 440, R, top + 440, C["line"], 1)
+    cv.text((L, top + 470), "Stripped sizes", 17, 700, C["slate"], anchor="lm")
+    rts, sqs = bs["rattledb_proved"]["stripped_bytes"], bs["sqlite_cli_static"]["stripped_bytes"]
+    cv.text((L, top + 500), f"RattleDB {fp_mb_bytes(rts)}   ·   SQLite {fp_mb_bytes(sqs)}", 16, 500, C["slate"], anchor="lm")
+    rs = sqs / rts
+    cv.text((L, top + 526), f"Static SQLite shell is {rs:.2f}× larger after strip" if rs >= 1 else f"RattleDB is {1 / rs:.2f}× larger after strip", 15, 500, C["muted"], anchor="lm")
+    cv.text((L, bottom - 34), "MB = MiB (1,048,576 bytes) · unstripped unless noted", 13.5, 500, C["faint"], anchor="lm")
+
+    # ---------------- middle: peak memory
+    x0, x1 = cols[1]
+    cv.card([x0, top, x1, bottom], 24)
+    L, R = x0 + pad, x1 - pad
+    fp_heading(cv, L, top + 38, "Peak Memory (100K rows)", "peak RSS of the full benchmark, median of 5 runs")
+    modes = fp["peak_rss_100k_benchmark"]["modes"]
+    y = top + 104
+    for mode, label in [("memory", ":memory:"), ("wal_normal", "WAL NORMAL"), ("wal_full", "WAL FULL")]:
+        m = modes[mode]
+        rtk, sqk = m["rattledb_median_kb"], m["sqlite_median_kb"]
+        cv.text((L, y), label, 19, 700, C["ink"], anchor="lm")
+        outcome_pill(cv, R, y, rtk, sqk, "smaller", 15.5)
+        fp_bars(cv, L, y + 22, R - L, rtk, sqk, fp_mb_kb, bh=17, gap=7)
+        y += 124
+    cv.line(L, top + 462, R, top + 462, C["line"], 1)
+    sr = fp.get("startup_rss_select_1") or {}
+    idle = fp.get("idle_http_server_rss") or {}
+    cv.text((L, top + 492), "Startup & idle server RSS", 17, 700, C["slate"], anchor="lm")
+    ny = top + 524
+    if sr.get("rattledb_proved") and sr.get("sqlite_cli_static"):
+        cv.text((L, ny), "Startup, SELECT 1 (peak RSS)", 15.5, 500, C["slate"], anchor="lm")
+        cv.text((R, ny), f"{fp_mb_kb(sr['rattledb_proved']['median_kb'])}  ·  {fp_mb_kb(sr['sqlite_cli_static']['median_kb'])}", 15.5, 600, C["ink"], anchor="rm", mono=True)
+        ny += 28
+    if idle.get("memory") and idle.get("file"):
+        cv.text((L, ny), "Idle rattledb --serve, :memory:", 15.5, 500, C["slate"], anchor="lm")
+        cv.text((R, ny), fp_mb_kb(idle["memory"]["median_kb"]), 15.5, 600, C["rt_val"], anchor="rm", mono=True)
+        ny += 28
+        cv.text((L, ny), "Idle rattledb --serve, file", 15.5, 500, C["slate"], anchor="lm")
+        cv.text((R, ny), fp_mb_kb(idle["file"]["median_kb"]), 15.5, 600, C["rt_val"], anchor="rm", mono=True)
+
+    # ---------------- right: on-disk + cold startup
+    x0, x1 = cols[2]
+    cv.card([x0, top, x1, bottom], 24)
+    L, R = x0 + pad, x1 - pad
+    fp_heading(cv, L, top + 38, "On-Disk Database Size", "100K users rows, WAL NORMAL, checkpointed")
+    od = fp["on_disk_100k_users"]
+    rtb, sqb = od["rattledb"]["total_bytes"], od["sqlite"]["total_bytes"]
+    y = top + 104
+    cv.text((L, y), "Database file", 19, 700, C["ink"], anchor="lm")
+    outcome_pill(cv, R, y, rtb, sqb, "smaller", 15.5)
+    fp_bars(cv, L, y + 24, R - L, rtb, sqb, fp_mb_bytes, bh=22, gap=8)
+    rows = od.get("rows", 100000)
+    cv.text((L, y + 104), "Bytes per row", 16, 600, C["slate"], anchor="lm")
+    cv.text((R, y + 104), f"{rtb / rows:.1f} B  ·  {sqb / rows:.1f} B", 16, 600, C["ink"], anchor="rm", mono=True)
+    # small legend dots before the bytes-per-row values
+    vw = cv.width(f"{rtb / rows:.1f} B  ·  {sqb / rows:.1f} B", 16, 600, mono=True)
+    cv.text((R - vw, y + 130), "RattleDB", 13.5, 600, C["rt_val"], anchor="lm")
+    cv.text((R, y + 130), "SQLite", 13.5, 600, C["sq_val"], anchor="rm")
+
+    cv.line(L, top + 352, R, top + 352, C["line"], 1)
+    fp_heading(cv, L, top + 390, "Cold Startup", "one-shot SELECT 1, median of 31 pinned runs")
+    cs = fp["cold_startup"]
+    rtc, sqc = cs["rattledb_proved"]["median_ms"], cs["sqlite_cli_static"]["median_ms"]
+    y = top + 452
+    cv.text((L, y), "Process start to exit", 19, 700, C["ink"], anchor="lm")
+    outcome_pill(cv, R, y, rtc, sqc, "faster", 15.5)
+    fp_bars(cv, L, y + 24, R - L, rtc, sqc, lambda v: f"{v:.2f} ms", bh=22, gap=8)
+    cv.text((L, bottom - 34), "MB = MiB (1,048,576 bytes)", 13.5, 500, C["faint"], anchor="lm")
+
+    fy = 856
+    cv.text((M, fy), f"SQLite {SQV} · gcc -O3 -march=native · Peak RSS via wait4 · Median of pinned runs on one CPU core", 17, 500, C["muted"], anchor="lm")
+    cv.text((W - M, fy), "Lower is better for size, memory and startup", 17, 500, C["muted"], anchor="rm")
+    return cv.save("x-card-4-footprint.png")
+
 os.makedirs(OUT, exist_ok=True)
 written = [card1(SPEC["cards"]["card1"]), card2(SPEC["cards"]["card2"]), card3(SPEC["cards"]["card3"])]
+if SPEC["cards"].get("card4"):
+    written.append(card4(SPEC["cards"]["card4"]))
 for p in written:
     im = Image.open(p)
     print(f"wrote {p} ({im.size[0]}x{im.size[1]})" + ("  [PLACEHOLDER DATA]" if PH and "stack" not in p else ""))
