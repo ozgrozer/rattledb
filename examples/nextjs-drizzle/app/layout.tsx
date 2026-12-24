@@ -1,6 +1,12 @@
-export const metadata = { title: "RattleDB + Drizzle + Next.js" };
+import type { ReactNode } from "react";
+import "./globals.css";
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export const metadata = {
+  title: "Notes · RattleDB + Drizzle + Next.js",
+  description: "A simple Apple Notes–style notes app backed by RattleDB through Drizzle ORM.",
+};
+
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <body>{children}</body>
